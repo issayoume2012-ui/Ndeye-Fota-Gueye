@@ -4106,52 +4106,90 @@ def render_researchers():
                      column_config={"id":st.column_config.NumberColumn("ID",format="%d"),
                                     "lien":st.column_config.LinkColumn("Lien du document",display_text="Ouvrir ↗")})
 
-        # Gestion individuelle des documents de valorisation : modification et suppression.
-        st.markdown("### ✏️ Gérer les documents de valorisation")
-        action_options={f"{r.titre} — {r.annee or 'Année non précisée'} (ID {r.id})":int(r.id)
-                        for r in actions.itertuples()}
-        selected_action=st.selectbox("Document à modifier ou supprimer",list(action_options),
-                                     key=f"researcher_valorization_manage_{researcher_id}")
-        valorization_id=action_options[selected_action]
-        record=q("SELECT * FROM researcher_valorization WHERE id=?",(valorization_id,),fetch=True)
-        if record:
-            record=record[0]
-            with st.form(f"researcher_valorization_edit_form_{valorization_id}"):
+        # Bloc unique de gestion : modification/suppression du profil et de ses valorisations.
+        with st.expander("✏️ MODIFIER OU SUPPRIMER — CHERCHEUR ET VALORISATION", expanded=True):
+            st.markdown("#### 1. Modifier le profil du chercheur")
+            profile_record=profile.iloc[0].to_dict()
+            with st.form(f"researcher_profile_edit_form_{researcher_id}"):
                 c1,c2,c3=st.columns(3)
-                titre=c1.text_input("Titre du document *",value=record.get("titre") or "")
-                auteurs=c2.text_input("Auteur(s)",value=record.get("auteurs") or "")
-                annee=c3.number_input("Année",1900,2100,value=int(record.get("annee") or date.today().year))
+                edit_nom=c1.text_input("Nom *",value=profile_record.get("nom") or "")
+                edit_prenom=c2.text_input("Prénom",value=profile_record.get("prenom") or "")
+                edit_fonction=c3.text_input("Grade / fonction",value=profile_record.get("grade_fonction") or "")
                 c1,c2,c3=st.columns(3)
-                type_document=c1.text_input("Type de document",value=record.get("type_document") or record.get("type_valorisation") or "")
-                domaine=c2.text_input("Domaine",value=record.get("domaine") or "")
-                thematique=c3.text_input("Thématique",value=record.get("thematique") or "")
-                mots_cles=st.text_input("Mots-clés",value=record.get("mots_cles") or "")
-                c1,c2=st.columns(2)
-                etat=c1.selectbox("État",["Disponible","En préparation","À vérifier","Archivé"],
-                    index=["Disponible","En préparation","À vérifier","Archivé"].index(record.get("etat")) if record.get("etat") in ["Disponible","En préparation","À vérifier","Archivé"] else 0)
-                format_document=c2.selectbox("Format",["Papier","Numérique","Papier + numérique","Autre"],
-                    index=["Papier","Numérique","Papier + numérique","Autre"].index(record.get("format_document")) if record.get("format_document") in ["Papier","Numérique","Papier + numérique","Autre"] else 0)
-                resume=st.text_area("Résumé / description",value=record.get("resume") or "")
-                lien=st.text_input("Lien du document / Google Drive",value=record.get("lien") or "")
-                observations=st.text_area("Observations",value=record.get("observations") or "")
-                update_action=st.form_submit_button("💾 Enregistrer les modifications",type="primary")
-            if update_action:
-                if not titre.strip():
-                    st.error("Le titre du document est obligatoire.")
+                edit_unite=c1.text_input("Unité / laboratoire",value=profile_record.get("unite_laboratoire") or "")
+                edit_expertise=c2.text_input("Domaine d’expertise",value=profile_record.get("domaine_expertise") or "")
+                edit_profile_keywords=c3.text_input("Mots-clés du chercheur",value=profile_record.get("mots_cles") or "")
+                c1,c2,c3=st.columns(3)
+                edit_email=c1.text_input("E-mail",value=profile_record.get("email") or "")
+                edit_telephone=c2.text_input("Téléphone",value=profile_record.get("telephone") or "")
+                edit_orcid=c3.text_input("ORCID",value=profile_record.get("ORCID") or "")
+                edit_bio=st.text_area("Biographie courte",value=profile_record.get("biographie") or "")
+                edit_profil=st.text_area("Profil scientifique complet",value=profile_record.get("profil_complet") or "")
+                edit_photo=st.text_input("Photo / portrait (lien)",value=profile_record.get("photo") or "")
+                edit_cv=st.text_input("CV / dossier professionnel (lien)",value=profile_record.get("cv_fichier") or "")
+                edit_profile_link=st.text_input("Page institutionnelle / ORCID (lien)",value=profile_record.get("lien_profil") or "")
+                edit_profile_notes=st.text_area("Observations sur le profil",value=profile_record.get("observations") or "")
+                save_profile=st.form_submit_button("💾 Enregistrer les modifications du chercheur",type="primary",use_container_width=True)
+            if save_profile:
+                if not edit_nom.strip():
+                    st.error("Le nom du chercheur est obligatoire.")
                 else:
-                    q("""UPDATE researcher_valorization SET titre=?,auteurs=?,annee=?,type_document=?,domaine=?,thematique=?,mots_cles=?,etat=?,format_document=?,resume=?,lien=?,observations=?,type_valorisation=?,support=? WHERE id=?""",
-                      (titre.strip(),auteurs,int(annee),type_document,domaine,thematique,mots_cles,etat,format_document,resume,lien,observations,type_document,format_document,valorization_id))
-                    st.success("Document de valorisation modifié avec succès.")
+                    q("""UPDATE researcher_profiles SET nom=?,prenom=?,grade_fonction=?,unite_laboratoire=?,domaine_expertise=?,mots_cles=?,biographie=?,profil_complet=?,email=?,telephone=?,ORCID=?,photo=?,cv_fichier=?,lien_profil=?,observations=? WHERE id=?""",
+                      (edit_nom.strip(),edit_prenom,edit_fonction,edit_unite,edit_expertise,edit_profile_keywords,edit_bio,edit_profil,edit_email,edit_telephone,edit_orcid,edit_photo,edit_cv,edit_profile_link,edit_profile_notes,researcher_id))
+                    st.success("Profil du chercheur modifié avec succès.")
                     st.rerun()
-            with st.expander("🗑️ Supprimer ce document de valorisation"):
-                st.warning("La suppression est définitive. Seul le document sélectionné sera supprimé.")
-                confirm_delete=st.checkbox(f"Je confirme la suppression de « {record.get('titre') or ''} » (ID {valorization_id}).",
-                                           key=f"researcher_valorization_delete_confirm_{valorization_id}")
-                if st.button("Supprimer définitivement",key=f"researcher_valorization_delete_{valorization_id}",
-                             disabled=not confirm_delete):
-                    q("DELETE FROM researcher_valorization WHERE id=?",(valorization_id,))
-                    st.success("Document de valorisation supprimé.")
-                    st.rerun()
+
+            st.markdown("#### 2. Modifier ou supprimer un document de valorisation")
+            if actions.empty:
+                st.info("Aucun document de valorisation à modifier ou supprimer pour ce chercheur.")
+            else:
+                action_options={f"{r.titre} — {r.annee or 'Année non précisée'} (ID {r.id})":int(r.id)
+                                for r in actions.itertuples()}
+                selected_action=st.selectbox("Document de valorisation à gérer",list(action_options),
+                                             key=f"researcher_valorization_manage_{researcher_id}")
+                valorization_id=action_options[selected_action]
+                record_rows=q("SELECT * FROM researcher_valorization WHERE id=?",(valorization_id,),fetch=True)
+                if record_rows:
+                    record=record_rows[0]
+                    with st.form(f"researcher_valorization_edit_form_{valorization_id}"):
+                        c1,c2,c3=st.columns(3)
+                        titre=c1.text_input("Titre du document *",value=record.get("titre") or "")
+                        auteurs=c2.text_input("Auteur(s)",value=record.get("auteurs") or "")
+                        annee=c3.number_input("Année",1900,2100,value=int(record.get("annee") or date.today().year))
+                        c1,c2,c3=st.columns(3)
+                        type_document=c1.text_input("Type de document",value=record.get("type_document") or record.get("type_valorisation") or "")
+                        domaine=c2.text_input("Domaine",value=record.get("domaine") or "")
+                        thematique=c3.text_input("Thématique",value=record.get("thematique") or "")
+                        mots_cles=st.text_input("Mots-clés",value=record.get("mots_cles") or "")
+                        states=["Disponible","En préparation","À vérifier","Archivé"]
+                        formats=["Papier","Numérique","Papier + numérique","Autre"]
+                        etat=st.selectbox("État",states,index=states.index(record.get("etat")) if record.get("etat") in states else 0)
+                        format_document=st.selectbox("Format",formats,index=formats.index(record.get("format_document")) if record.get("format_document") in formats else 0)
+                        resume=st.text_area("Résumé / description",value=record.get("resume") or "")
+                        lien=st.text_input("Lien du document / Google Drive",value=record.get("lien") or "")
+                        observations=st.text_area("Observations",value=record.get("observations") or "")
+                        update_action=st.form_submit_button("💾 Enregistrer les modifications du document",type="primary",use_container_width=True)
+                    if update_action:
+                        if not titre.strip():
+                            st.error("Le titre du document est obligatoire.")
+                        else:
+                            q("""UPDATE researcher_valorization SET titre=?,auteurs=?,annee=?,type_document=?,domaine=?,thematique=?,mots_cles=?,etat=?,format_document=?,resume=?,lien=?,observations=?,type_valorisation=?,support=? WHERE id=?""",
+                              (titre.strip(),auteurs,int(annee),type_document,domaine,thematique,mots_cles,etat,format_document,resume,lien,observations,type_document,format_document,valorization_id))
+                            st.success("Document de valorisation modifié avec succès.")
+                            st.rerun()
+                    confirm_doc_delete=st.checkbox(f"Confirmer la suppression définitive du document « {record.get('titre') or ''} » (ID {valorization_id})",key=f"researcher_valorization_delete_confirm_{valorization_id}")
+                    if st.button("🗑️ Supprimer le document sélectionné",key=f"researcher_valorization_delete_{valorization_id}",disabled=not confirm_doc_delete):
+                        q("DELETE FROM researcher_valorization WHERE id=?",(valorization_id,))
+                        st.success("Document de valorisation supprimé.")
+                        st.rerun()
+
+            st.markdown("#### 3. Supprimer le profil du chercheur")
+            st.warning("La suppression du profil est définitive. Les liens entre ce chercheur et ses documents seront également supprimés. Les documents de valorisation eux-mêmes sont conservés.")
+            confirm_profile_delete=st.checkbox(f"Je confirme la suppression définitive du profil de {profile_record.get('prenom') or ''} {profile_record.get('nom') or ''} (ID {researcher_id}).",key=f"researcher_profile_delete_confirm_{researcher_id}")
+            if st.button("🗑️ Supprimer le profil du chercheur",key=f"researcher_profile_delete_{researcher_id}",disabled=not confirm_profile_delete):
+                q("DELETE FROM researcher_profiles WHERE id=?",(researcher_id,))
+                st.success("Profil du chercheur supprimé.")
+                st.rerun()
 
     parent={f"Profil — {k}":v for k,v in profile.iloc[0].to_dict().items() if k not in ("id","created_at")} if not profile.empty else {}
     children=actions.to_dict(orient="records") if not actions.empty else [{"titre":"Aucun document de valorisation"}]
