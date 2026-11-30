@@ -4095,12 +4095,64 @@ def render_researchers():
     chosen=st.selectbox("Consulter la fiche et ses documents",list(options),key="researcher_documents_report_selector")
     researcher_id=options[chosen]
     profile=df("SELECT * FROM researcher_profiles WHERE id=?",(researcher_id,))
-    actions=df("""SELECT rv.titre,rv.auteurs,rv.annee,rv.type_document,rv.domaine,rv.thematique,rv.mots_cles,rv.etat,rv.format_document,rv.resume,rv.lien,rv.observations,rv.date_action,rv.type_valorisation,rv.support
+    actions=df("""SELECT rv.id,rv.titre,rv.auteurs,rv.annee,rv.type_document,rv.domaine,rv.thematique,rv.mots_cles,rv.etat,rv.format_document,rv.resume,rv.lien,rv.observations,rv.date_action,rv.type_valorisation,rv.support
         FROM researcher_valorization rv JOIN researcher_valorization_researchers rvr ON rvr.valorization_id=rv.id
         WHERE rvr.researcher_id=? ORDER BY rv.annee DESC NULLS LAST,rv.id DESC""",(researcher_id,))
     st.markdown(f"#### Documents rattachés ({len(actions)})")
-    if actions.empty: st.info("Aucun document de valorisation n’est encore rattaché à ce profil.")
-    else: st.dataframe(actions,use_container_width=True,hide_index=True,column_config={"lien":st.column_config.LinkColumn("Lien du document",display_text="Ouvrir ↗")})
+    if actions.empty:
+        st.info("Aucun document de valorisation n’est encore rattaché à ce profil.")
+    else:
+        st.dataframe(actions,use_container_width=True,hide_index=True,
+                     column_config={"id":st.column_config.NumberColumn("ID",format="%d"),
+                                    "lien":st.column_config.LinkColumn("Lien du document",display_text="Ouvrir ↗")})
+
+        # Gestion individuelle des documents de valorisation : modification et suppression.
+        st.markdown("### ✏️ Gérer les documents de valorisation")
+        action_options={f"{r.titre} — {r.annee or 'Année non précisée'} (ID {r.id})":int(r.id)
+                        for r in actions.itertuples()}
+        selected_action=st.selectbox("Document à modifier ou supprimer",list(action_options),
+                                     key=f"researcher_valorization_manage_{researcher_id}")
+        valorization_id=action_options[selected_action]
+        record=q("SELECT * FROM researcher_valorization WHERE id=?",(valorization_id,),fetch=True)
+        if record:
+            record=record[0]
+            with st.form(f"researcher_valorization_edit_form_{valorization_id}"):
+                c1,c2,c3=st.columns(3)
+                titre=c1.text_input("Titre du document *",value=record.get("titre") or "")
+                auteurs=c2.text_input("Auteur(s)",value=record.get("auteurs") or "")
+                annee=c3.number_input("Année",1900,2100,value=int(record.get("annee") or date.today().year))
+                c1,c2,c3=st.columns(3)
+                type_document=c1.text_input("Type de document",value=record.get("type_document") or record.get("type_valorisation") or "")
+                domaine=c2.text_input("Domaine",value=record.get("domaine") or "")
+                thematique=c3.text_input("Thématique",value=record.get("thematique") or "")
+                mots_cles=st.text_input("Mots-clés",value=record.get("mots_cles") or "")
+                c1,c2=st.columns(2)
+                etat=c1.selectbox("État",["Disponible","En préparation","À vérifier","Archivé"],
+                    index=["Disponible","En préparation","À vérifier","Archivé"].index(record.get("etat")) if record.get("etat") in ["Disponible","En préparation","À vérifier","Archivé"] else 0)
+                format_document=c2.selectbox("Format",["Papier","Numérique","Papier + numérique","Autre"],
+                    index=["Papier","Numérique","Papier + numérique","Autre"].index(record.get("format_document")) if record.get("format_document") in ["Papier","Numérique","Papier + numérique","Autre"] else 0)
+                resume=st.text_area("Résumé / description",value=record.get("resume") or "")
+                lien=st.text_input("Lien du document / Google Drive",value=record.get("lien") or "")
+                observations=st.text_area("Observations",value=record.get("observations") or "")
+                update_action=st.form_submit_button("💾 Enregistrer les modifications",type="primary")
+            if update_action:
+                if not titre.strip():
+                    st.error("Le titre du document est obligatoire.")
+                else:
+                    q("""UPDATE researcher_valorization SET titre=?,auteurs=?,annee=?,type_document=?,domaine=?,thematique=?,mots_cles=?,etat=?,format_document=?,resume=?,lien=?,observations=?,type_valorisation=?,support=? WHERE id=?""",
+                      (titre.strip(),auteurs,int(annee),type_document,domaine,thematique,mots_cles,etat,format_document,resume,lien,observations,type_document,format_document,valorization_id))
+                    st.success("Document de valorisation modifié avec succès.")
+                    st.rerun()
+            with st.expander("🗑️ Supprimer ce document de valorisation"):
+                st.warning("La suppression est définitive. Seul le document sélectionné sera supprimé.")
+                confirm_delete=st.checkbox(f"Je confirme la suppression de « {record.get('titre') or ''} » (ID {valorization_id}).",
+                                           key=f"researcher_valorization_delete_confirm_{valorization_id}")
+                if st.button("Supprimer définitivement",key=f"researcher_valorization_delete_{valorization_id}",
+                             disabled=not confirm_delete):
+                    q("DELETE FROM researcher_valorization WHERE id=?",(valorization_id,))
+                    st.success("Document de valorisation supprimé.")
+                    st.rerun()
+
     parent={f"Profil — {k}":v for k,v in profile.iloc[0].to_dict().items() if k not in ("id","created_at")} if not profile.empty else {}
     children=actions.to_dict(orient="records") if not actions.empty else [{"titre":"Aucun document de valorisation"}]
     report=pd.DataFrame([{**parent,**{f"Document — {k}":v for k,v in row.items()}} for row in children])
