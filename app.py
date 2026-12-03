@@ -4337,13 +4337,74 @@ def _scientific_record_manager(table, type_column, type_value, key_prefix):
             st.success("Fiche supprimée définitivement."); st.rerun()
 
 
+def _scientific_document_prefill(form_prefix, expected_type):
+    """Lit un PDF/DOCX et préremplit les champs scientifiques, sans enregistrer automatiquement."""
+    st.markdown("**🤖 Remplir cette fiche avec un document**")
+    upload = st.file_uploader(
+        "Joindre le document source (PDF ou Word .docx)",
+        type=["pdf", "docx"], key=f"{form_prefix}_source_file",
+        help="Le document sert uniquement à extraire les informations de cette fiche. Vérifiez les champs avant l'enregistrement."
+    )
+    instruction = st.text_input(
+        "Consigne à l’IA (facultatif)",
+        value="Extrais les informations nécessaires et remplis les champs de la fiche.",
+        key=f"{form_prefix}_source_instruction"
+    )
+    if st.button("✨ Extraire et remplir les champs", key=f"{form_prefix}_extract", type="secondary", disabled=upload is None):
+        try:
+            text = _extract_uploaded_ai_document(upload)
+            if not text.strip():
+                raise RuntimeError("Aucun texte exploitable. Si le PDF est scanné, utilisez une version OCRisée.")
+            fields = ["titre", "auteurs", "annee", "domaine", "projet", "public_cible", "resume", "mots_cles", "reference", "lien", "statut", "observations"]
+            task = (
+                f"Tu extrais les métadonnées d'un document destiné à la sous-rubrique « {expected_type} » du registre Résultats scientifiques CRA/ISRA. "
+                "Retourne UNIQUEMENT un objet JSON valide, sans markdown, avec exactement ces clés : " + ", ".join(fields) + ". "
+                "Règles : titre obligatoire si présent; auteurs fidèles au document; année de publication/soutenance/création et non l'année actuelle; "
+                "résumé fidèle; mots-clés séparés par des virgules; référence/DOI seulement si explicitement indiqué; lien vide si aucun lien fourni; "
+                "statut = Disponible uniquement si le document fourni est exploitable, sinon À vérifier; observations pour signaler ambiguïtés ou champs absents. "
+                "Ne déduis pas les noms, dates, projets, DOI ou autres faits. Pour toute information absente, utilise une chaîne vide; année = null. "
+                "Si plusieurs dates existent, choisis celle correspondant à la publication/soutenance. "
+                f"Consigne complémentaire : {instruction}\n\nDOCUMENT SOURCE :\n{text[:50000]}"
+            )
+            with st.spinner("Lecture du document et extraction des champs…"):
+                raw = _ask_gemini(task, {"source": "document_joint", "document": upload.name}, [])
+            cleaned = re.sub(r"^```(?:json)?\s*|\s*```$", "", raw.strip(), flags=re.IGNORECASE)
+            match = re.search(r"\{.*\}", cleaned, flags=re.DOTALL)
+            if not match:
+                raise RuntimeError("L’IA n’a pas retourné les champs structurés attendus. Réessayez avec un document plus lisible.")
+            values = json.loads(match.group(0))
+            for field in fields:
+                value = values.get(field, "")
+                if field == "annee":
+                    try:
+                        value = int(value) if value not in (None, "", "Non renseigné") else date.today().year
+                        value = max(1900, min(2100, value))
+                    except (TypeError, ValueError):
+                        value = date.today().year
+                elif value is None:
+                    value = ""
+                else:
+                    value = str(value)
+                if field == "statut" and value not in {"Disponible", "En préparation", "Archivé"}:
+                    value = "Disponible"
+                st.session_state[f"{form_prefix}_{field}"] = value
+            st.session_state[f"{form_prefix}_prefill_notice"] = f"Champs extraits de {upload.name}. Vérifiez les informations puis cliquez sur Enregistrer."
+            st.rerun()
+        except Exception as exc:
+            st.error(f"Extraction impossible : {exc}")
+    notice = st.session_state.get(f"{form_prefix}_prefill_notice")
+    if notice:
+        st.success(notice)
+    st.caption("L’IA ne sauvegarde rien automatiquement : elle préremplit le formulaire. Vous gardez le contrôle et validez l’enregistrement.")
+
+
 def render_scientific_results():
     """Espace Résultats scientifiques organisé en six onglets métier."""
     st.header("🔬 Résultats scientifiques")
     st.caption(
         "Un espace unique pour les fiches techniques, mémoires, thèses, rapports, "
         "publications scientifiques, notes politiques et notes de synthèse. "
-        "Privilégiez les liens web, DOI et liens institutionnels : aucun fichier n'est téléversé."
+        "Joignez un PDF ou Word dans la sous-rubrique concernée : l’IA extrait les champs et préremplit la fiche. Vérifiez puis enregistrez."
     )
     st.markdown(
         '<div class="section-banner"><span>RÉSULTATS SCIENTIFIQUES</span>'
@@ -4358,22 +4419,24 @@ def render_scientific_results():
     ])
 
     def render_result_form(label):
+        prefix = f"sci_{label.replace(' ','_')}"
+        _scientific_document_prefill(prefix, label)
         with st.form(f"scientific_{label.replace(' ','_')}"):
             c1,c2,c3=st.columns(3)
-            titre=c1.text_input("Titre *", key=f"sci_titre_{label}")
-            auteurs=c2.text_input("Auteur(s)", key=f"sci_auteurs_{label}")
-            annee=c3.number_input("Année",1900,2100,value=date.today().year,key=f"sci_annee_{label}")
+            titre=c1.text_input("Titre *", key=f"{prefix}_titre")
+            auteurs=c2.text_input("Auteur(s)", key=f"{prefix}_auteurs")
+            annee=c3.number_input("Année",1900,2100,value=date.today().year,key=f"{prefix}_annee")
             c1,c2,c3=st.columns(3)
-            domaine=c1.text_input("Domaine",key=f"sci_domaine_{label}")
-            projet=c2.text_input("Projet",key=f"sci_projet_{label}")
-            public_cible=c3.text_input("Public cible",key=f"sci_public_{label}")
-            resume=st.text_area("Résumé",key=f"sci_resume_{label}")
+            domaine=c1.text_input("Domaine",key=f"{prefix}_domaine")
+            projet=c2.text_input("Projet",key=f"{prefix}_projet")
+            public_cible=c3.text_input("Public cible",key=f"{prefix}_public_cible")
+            resume=st.text_area("Résumé",key=f"{prefix}_resume")
             c1,c2,c3=st.columns(3)
-            mots=c1.text_input("Mots-clés",key=f"sci_mots_{label}")
-            reference=c2.text_input("Référence / DOI",key=f"sci_ref_{label}")
-            lien=drive_link_input("Lien web / document Drive",key=f"sci_lien_{label}")
-            statut=st.selectbox("Statut",["Disponible","En préparation","Archivé"],key=f"sci_statut_{label}")
-            observations=st.text_area("Observations",key=f"sci_obs_{label}")
+            mots=c1.text_input("Mots-clés",key=f"{prefix}_mots_cles")
+            reference=c2.text_input("Référence / DOI",key=f"{prefix}_reference")
+            lien=drive_link_input("Lien web / document Drive",key=f"{prefix}_lien")
+            statut=st.selectbox("Statut",["Disponible","En préparation","Archivé"],key=f"{prefix}_statut")
+            observations=st.text_area("Observations",key=f"{prefix}_observations")
             ok=st.form_submit_button("💾 Enregistrer",type="primary")
         if ok:
             if not titre.strip():
@@ -4404,6 +4467,7 @@ def render_scientific_results():
     with tab_publications_ist:
         st.subheader("📰 Publications scientifiques")
         st.caption("Les publications scientifiques de recherche restent gérées ici. Les ressources de référence et de documentation générale sont regroupées dans le Catalogue documentaire.")
+        _scientific_document_prefill("pubist", "Publication scientifique")
         with st.form("publications_ist_contenu_unique_form"):
             origine="Publication scientifique"
             c1,c2,c3=st.columns(3)
@@ -4415,8 +4479,8 @@ def render_scientific_results():
             domaine=c2.text_input("Domaine / thématique",key="pubist_domaine")
             projet=c3.text_input("Projet associé",key="pubist_projet")
             c1,c2,c3=st.columns(3)
-            mots=c1.text_input("Mots-clés",key="pubist_mots")
-            public_cible=c2.text_input("Public cible / chercheur associé",key="pubist_public")
+            mots=c1.text_input("Mots-clés",key="pubist_mots_cles")
+            public_cible=c2.text_input("Public cible / chercheur associé",key="pubist_public_cible")
             langue=c3.text_input("Langue",value="Français",key="pubist_langue")
             resume=st.text_area("Résumé",key="pubist_resume")
             c1,c2,c3=st.columns(3)
@@ -4450,6 +4514,7 @@ def render_scientific_results():
 
     def render_publication_note(ptype, icon):
         st.subheader(f"{icon} {ptype}")
+        _scientific_document_prefill(ptype, ptype)
         with st.form(f"publication_{ptype.replace(' ','_')}"):
             c1,c2,c3=st.columns(3)
             titre=c1.text_input("Titre *",key=f"{ptype}_titre")
@@ -4458,10 +4523,10 @@ def render_scientific_results():
             c1,c2,c3=st.columns(3)
             domaine=c1.text_input("Domaine",key=f"{ptype}_domaine")
             projet=c2.text_input("Projet",key=f"{ptype}_projet")
-            public_cible=c3.text_input("Public cible",key=f"{ptype}_public")
+            public_cible=c3.text_input("Public cible",key=f"{ptype}_public_cible")
             resume=st.text_area("Résumé",key=f"{ptype}_resume")
             c1,c2,c3=st.columns(3)
-            mots=c1.text_input("Mots-clés",key=f"{ptype}_mots")
+            mots=c1.text_input("Mots-clés",key=f"{ptype}_mots_cles")
             reference=c2.text_input("Référence / DOI",key=f"{ptype}_reference")
             lien=drive_link_input("Lien web / document Drive",key=f"{ptype}_lien")
             statut=st.selectbox("Statut",["Disponible","En préparation","Archivé"],key=f"{ptype}_statut")
