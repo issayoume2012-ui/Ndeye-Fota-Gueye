@@ -170,25 +170,14 @@ GOOGLE_DRIVE_HOME = (
     "?authuser=" + GOOGLE_DRIVE_ACCOUNT
 )
 
-def drive_link_input(label="Lien Google Drive / URL", key=None, help_text=None):
-    """Ouvre Google Drive dans un nouvel onglet puis récupère le lien partagé collé."""
-    st.markdown(
-        f'<div style="margin:6px 0 3px;padding:9px 12px;'
-        f'background:#eef7f1;border:1px solid #cfe5d5;border-radius:10px;">'
-        f'<b>📂 Joindre depuis Google Drive</b><br>'
-        f'<a href="{GOOGLE_DRIVE_HOME}" target="_blank" rel="noopener noreferrer">'
-        f' Ouvrir le Drive de {GOOGLE_DRIVE_ACCOUNT} ↗</a>'
-        f'<span style="color:#52616b;font-size:0.82rem;"> — Dans Drive : '
-        f'clic droit sur le fichier → Partager → Copier le lien.</span></div>',
-        unsafe_allow_html=True,
-    )
-    value = st.text_input(
-        label,
+def drive_link_input(label="Lien / référence web", key=None, help_text=None):
+    """Champ de lien simple ; aucun sélecteur ni bouton Google Drive n'est proposé."""
+    return st.text_input(
+        label.replace("Google Drive / ", "").replace("Google Drive", "").replace("fichier Drive", "fichier"),
         key=key,
-        placeholder="Collez ici le lien Google Drive copié (ou une URL / DOI)",
-        help=help_text or "Le lien est enregistré dans la rubrique correspondante. Vérifiez les droits de partage du fichier.",
-    )
-    return value.strip()
+        placeholder="Collez un lien web, DOI ou URL de fichier si nécessaire",
+        help=help_text or "Lien facultatif vers une ressource accessible.",
+    ).strip()
 
 
 # -----------------------------
@@ -2216,7 +2205,7 @@ def render_record_manager(current_page):
 st.markdown("""
 <div class="hero" style="padding:34px 38px;border-radius:26px;box-shadow:0 18px 55px rgba(11,79,138,.18);">
 <div class="hero-badge">ISRA • CRA • PLATEFORME INTERNE</div>
-<h1 style="font-size:2.45rem;letter-spacing:-.02em;">📚 IST et Communication</h1>
+<h1 style="font-size:2.45rem;letter-spacing:-.02em;">📚 Plateforme de gestion CRA / ISRA</h1>
 <p style="font-size:1.03rem;">Pilotage de la communication, des activités, du Catalogue documentaire unifié, des visiteurs, de la valorisation scientifique et des résultats de recherche.</p>
 </div>
 """, unsafe_allow_html=True)
@@ -3077,7 +3066,9 @@ def _ask_gemini(question, context, history):
     if not api_key:
         raise RuntimeError("La clé Gemini n'est pas configurée. Ajoutez GEMINI_API_KEY dans les secrets Streamlit.")
     model = (os.getenv("GEMINI_MODEL", "gemini-3.5-flash-lite") or "gemini-3.5-flash-lite").strip()
-    if isinstance(context, dict) and context.get("source") == "Agrégations calculées localement sur toutes les lignes trouvées":
+    if isinstance(context, dict) and context.get("source") == "document_joint":
+        coverage_instruction = "Un fichier PDF ou Word a été joint. Appuie-toi d'abord sur son texte extrait et sur les données explicitement présentes dans le contexte. Ne complète jamais les champs manquants par supposition ; écris « Non renseigné » si l'information est absente. "
+    elif isinstance(context, dict) and context.get("source") == "Agrégations calculées localement sur toutes les lignes trouvées":
         coverage_instruction = "Le contexte contient des agrégations exactes calculées sur toutes les lignes retrouvées. Appuie l’analyse sur ces chiffres et ne prétends pas avoir vu d’autres détails textuels. "
     elif isinstance(context, dict) and context.get("source") == "knowledge_only":
         coverage_instruction = "Aucune recherche dans la base interne n’était nécessaire. Réponds avec tes connaissances professionnelles générales, sans prétendre que ces éléments proviennent des données CRA/ISRA. Signale clairement toute hypothèse ou information à vérifier. "
@@ -3168,6 +3159,33 @@ def _ask_gemini(question, context, history):
             raise RuntimeError("Le serveur Gemini n’a pas répondu en 15 secondes (délai dépassé).") from exc
 
 
+
+def _extract_uploaded_ai_document(uploaded_file):
+    """Extrait le texte d'un PDF ou DOCX pour l'assistant, sans conserver le fichier."""
+    if uploaded_file is None:
+        return ""
+    name=(uploaded_file.name or "").lower()
+    raw=uploaded_file.getvalue()
+    if name.endswith(".pdf"):
+        try:
+            from pypdf import PdfReader
+        except ImportError:
+            try:
+                from PyPDF2 import PdfReader
+            except ImportError as exc:
+                raise RuntimeError("Installez pypdf pour lire les fichiers PDF.") from exc
+        reader=PdfReader(io.BytesIO(raw))
+        return "\n".join((page.extract_text() or "") for page in reader.pages)[:60000]
+    if name.endswith(".docx"):
+        import zipfile
+        from xml.etree import ElementTree
+        with zipfile.ZipFile(io.BytesIO(raw)) as archive:
+            xml_data=archive.read("word/document.xml")
+        root=ElementTree.fromstring(xml_data)
+        ns={"w":"http://schemas.openxmlformats.org/wordprocessingml/2006/main"}
+        return "\n".join("".join(node.itertext()) for node in root.findall(".//w:p",ns))[:60000]
+    raise RuntimeError("Format non pris en charge. Joignez un PDF ou un document Word .docx.")
+
 def render_ai_assistant():
     if not CURRENT_USER:
         return
@@ -3220,6 +3238,7 @@ def render_ai_assistant():
 
     # Le formulaire reste hors du bloc de traitement pour apparaître à chaque rendu.
     with st.form("fota_gueye_chat_form", clear_on_submit=True):
+        uploaded_document = st.file_uploader("Joindre un document PDF ou Word (.docx)", type=["pdf", "docx"], key="fota_ai_document")
         question = st.text_area(
             "Votre message à Fota Gueye",
             placeholder="Ex. Combien de publications en 2024 ? Rédige une note sur les activités récentes…",
@@ -3232,7 +3251,17 @@ def render_ai_assistant():
         for old_message in st.session_state.ai_assistant_history:
             old_message.pop("full_results", None)
             old_message.pop("count_results", None)
-        st.session_state.ai_assistant_history.append({"role": "user", "content": question})
+        document_text = ""
+        try:
+            if uploaded_document is not None:
+                document_text = _extract_uploaded_ai_document(uploaded_document)
+                if not document_text.strip():
+                    raise RuntimeError("Aucun texte exploitable n’a été extrait. Le PDF est peut-être scanné ; utilisez un PDF OCRisé ou un DOCX.")
+        except Exception as upload_error:
+            st.error(str(upload_error))
+            st.stop()
+        effective_question = question.strip() + ("\n\nConsigne : réponds uniquement à partir du document joint et des informations ci-dessous. Si une information manque, indique-le.\nTexte du document joint :\n" + document_text if document_text else "")
+        st.session_state.ai_assistant_history.append({"role": "user", "content": question + (f"\n[Document joint : {uploaded_document.name}]" if uploaded_document else "")})
         full_results = []
         count_results = []
         with st.chat_message("assistant"):
@@ -3243,7 +3272,9 @@ def render_ai_assistant():
                     answer = "Bonjour, je suis Fota Gueye. Je peux rechercher les données enregistrées dans les espaces métiers, donner des chiffres exacts et rédiger une note à partir des résultats trouvés. Quel sujet recherchez-vous ?"
                 else:
                     with st.spinner("Recherche des données utiles et préparation de la réponse…"):
-                        if _assistant_question_needs_site_data(question):
+                        if document_text:
+                            context = {"source": "knowledge_only"}
+                        elif _assistant_question_needs_site_data(question):
                             context = _assistant_search_site(question)
                         else:
                             context = {"source": "knowledge_only"}
@@ -3285,7 +3316,11 @@ def render_ai_assistant():
                             if not _assistant_gemini_key():
                                 raise RuntimeError("La clé GEMINI_API_KEY est absente des secrets Streamlit.")
                             analysis_context = _assistant_build_analysis_context(context) if _assistant_wants_analysis(question) and context_is_database else context
-                            answer = _ask_gemini(question, analysis_context, st.session_state.ai_assistant_history)
+                            
+                            if document_text:
+                                analysis_context = {"source":"document_joint", "document": uploaded_document.name, "texte_extrait": document_text, "donnees_site": analysis_context}
+                                effective_question = question.strip() + "\n\nRéponds précisément à la demande en t'appuyant sur le document joint. Pour remplir une rubrique, reprends les informations présentes dans le document, respecte les champs demandés et marque « Non renseigné » si l'information est absente. N'invente aucune donnée."
+                            answer = _ask_gemini(effective_question, analysis_context, st.session_state.ai_assistant_history)
                 st.markdown(answer)
                 for index, section in enumerate(full_results):
                     _assistant_render_result_section(section, f"current_{index}")
@@ -3453,8 +3488,6 @@ def render_dashboard():
         ("Participants", counts.get("participants", 0)),
         ("Personnes", counts.get("people", 0)),
         ("📚 Catalogue documentaire total", catalogue_total),
-        ("Fonds bibliothèque", library_total),
-        ("Ressources documentaires / IST", ist_total),
         ("Consultations", counts.get("consultations", 0)),
         ("Prêts en cours", counts.get("loans_current", 0)),
         ("Prêts en retard", counts.get("loans_late", 0)),
@@ -3473,7 +3506,7 @@ def render_dashboard():
         with cols[i % 4]:
             st.markdown(f'<div class="metric"><div class="label">{label}</div><div class="value">{value}</div></div>', unsafe_allow_html=True)
 
-    st.markdown("### 🧬 Derniers documents de valorisation des chercheurs")
+    st.markdown("### 🧬 Dernières actions de valorisation des chercheurs")
     recent_valorization = df("""
         SELECT rv.titre, rv.auteurs, rv.annee,
                COALESCE(NULLIF(rv.type_document,''), rv.type_valorisation) AS type,
@@ -3487,7 +3520,7 @@ def render_dashboard():
         LIMIT 8
     """)
     if recent_valorization.empty:
-        st.info("Aucun document de valorisation n’est encore enregistré.")
+        st.info("Aucune action de valorisation n’est encore enregistrée.")
     else:
         st.dataframe(recent_valorization, use_container_width=True, hide_index=True,
                      column_config={"lien": st.column_config.LinkColumn("Document", display_text="Ouvrir ↗")})
@@ -3980,6 +4013,37 @@ def render_documentations():
     parent={f"Document — {k}":v for k,v in item.items() if k not in ("id","created_at")}
     children=operations.to_dict(orient="records") if not operations.empty else [{"operation":"Aucun suivi enregistré"}]
     export_buttons(pd.DataFrame([{**parent,**{f"Suivi — {k}":v for k,v in row.items()}} for row in children]),f"fiche_complete_document_{item_id}",f"Fiche complète document — {item.get('titre')}")
+    with st.expander("✏️ Modifier la fiche documentaire sélectionnée", expanded=False):
+        with st.form(f"edit_catalogue_item_{item_id}"):
+            c1,c2,c3=st.columns(3)
+            edit_title=c1.text_input("Titre *",value=item.get("titre") or "")
+            edit_authors=c2.text_input("Auteur(s)",value=item.get("auteurs") or "")
+            edit_year=c3.number_input("Année",1900,2100,value=int(item.get("annee") or date.today().year))
+            c1,c2,c3=st.columns(3)
+            edit_type=c1.text_input("Type de document",value=item.get("type_document") or "")
+            edit_domain=c2.text_input("Domaine",value=item.get("domaine") or "")
+            edit_theme=c3.text_input("Thématique",value=item.get("thematique") or "")
+            edit_keywords=st.text_input("Mots-clés",value=item.get("mots_cles") or "")
+            c1,c2,c3=st.columns(3)
+            edit_publisher=c1.text_input("Éditeur",value=item.get("editeur") or "")
+            edit_location=c2.text_input("Localisation",value=item.get("localisation") or "")
+            edit_isbn=c3.text_input("ISBN / Référence",value=item.get("isbn") or "")
+            c1,c2=st.columns(2)
+            edit_copies=c1.number_input("Nombre d’exemplaires",1,10000,value=int(item.get("exemplaires") or 1))
+            edit_available=c2.number_input("Exemplaires disponibles",0,10000,value=int(item.get("disponibles") or 0))
+            edit_summary=st.text_area("Résumé / description",value=item.get("resume") or "")
+            edit_link=st.text_input("Lien / référence web",value=item.get("lien") or "")
+            edit_notes=st.text_area("Observations",value=item.get("observations") or "")
+            edit_saved=st.form_submit_button("💾 Enregistrer les modifications",type="primary",use_container_width=True)
+        if edit_saved:
+            if not edit_title.strip():
+                st.error("Le titre du document est obligatoire.")
+            elif edit_available>edit_copies:
+                st.error("Les exemplaires disponibles ne peuvent pas dépasser le nombre total.")
+            else:
+                q("UPDATE library_items SET titre=?,auteurs=?,annee=?,type_document=?,domaine=?,thematique=?,mots_cles=?,editeur=?,localisation=?,isbn=?,exemplaires=?,disponibles=?,resume=?,lien=?,observations=? WHERE id=?",(edit_title.strip(),edit_authors,int(edit_year),edit_type,edit_domain,edit_theme,edit_keywords,edit_publisher,edit_location,edit_isbn,int(edit_copies),int(edit_available),edit_summary,edit_link,edit_notes,item_id))
+                st.success("Fiche documentaire mise à jour.")
+                st.rerun()
     st.dataframe(items,use_container_width=True,hide_index=True,column_config={"lien":st.column_config.LinkColumn("Lien",display_text="Ouvrir ↗")})
 
 def render_visitors():
@@ -4030,30 +4094,36 @@ def render_visitors():
 def render_researchers():
     """Fiche chercheur avec une ou plusieurs fiches documentaires de valorisation."""
     st.header("🧬 Valorisation des chercheurs")
-    st.caption("Créez le profil du chercheur puis ajoutez, dans la même saisie, les documents qui valorisent ses travaux.")
-    st.markdown('<div class="section-banner"><span>VALORISATION CHERCHEUR</span><strong>Profil + documents valorisés</strong></div>',unsafe_allow_html=True)
-    action_count=st.number_input("Nombre de documents de valorisation à ajouter",min_value=0,value=0,step=1,key="researcher_document_count")
+    st.caption("Sélectionnez un chercheur déjà enregistré pour réutiliser son profil, ou créez une nouvelle fiche. Ajoutez ensuite ses actions de valorisation.")
+    st.markdown('<div class="section-banner"><span>VALORISATION CHERCHEUR</span><strong>Profil chercheur + actions de valorisation</strong></div>',unsafe_allow_html=True)
+    saved_profiles=df("SELECT id,nom,prenom,grade_fonction,unite_laboratoire,domaine_expertise,mots_cles,biographie,profil_complet,email,telephone,ORCID,photo,cv_fichier,lien_profil,observations FROM researcher_profiles ORDER BY nom,prenom")
+    profile_options={f"{r.nom} {r.prenom or ''} — ID {r.id}":int(r.id) for r in saved_profiles.itertuples()}
+    profile_mode=st.radio("Profil chercheur",["Créer un nouveau profil","Utiliser un profil déjà enregistré"],horizontal=True,key="valorization_profile_mode")
+    selected_profile_label=st.selectbox("Chercheur déjà enregistré",list(profile_options),key="valorization_existing_profile") if profile_mode.startswith("Utiliser") and profile_options else None
+    selected_profile_id=profile_options.get(selected_profile_label) if selected_profile_label else None
+    selected_profile=(saved_profiles.loc[saved_profiles.id==selected_profile_id].iloc[0].to_dict() if selected_profile_id else {})
+    action_count=st.number_input("Nombre d’actions de valorisation à ajouter",min_value=0,value=0,step=1,key="researcher_document_count")
     with st.form("researcher_documents_complete_form"):
         st.markdown("### Profil du chercheur")
         c1,c2,c3=st.columns(3)
-        nom=c1.text_input("Nom *"); prenom=c2.text_input("Prénom"); fonction=c3.text_input("Grade / fonction")
+        nom=c1.text_input("Nom *",value=selected_profile.get("nom") or "",key=f"researcher_profile_{selected_profile_id or 'new'}_nom"); prenom=c2.text_input("Prénom",value=selected_profile.get("prenom") or "",key=f"researcher_profile_{selected_profile_id or 'new'}_prenom"); fonction=c3.text_input("Grade / fonction",value=selected_profile.get("grade_fonction") or "",key=f"researcher_profile_{selected_profile_id or 'new'}_fonction")
         c1,c2,c3=st.columns(3)
-        unite=c1.text_input("Unité / laboratoire"); expertise=c2.text_input("Domaine d’expertise"); profile_keywords=c3.text_input("Mots-clés du chercheur")
+        unite=c1.text_input("Unité / laboratoire",value=selected_profile.get("unite_laboratoire") or "",key=f"researcher_profile_{selected_profile_id or 'new'}_unite"); expertise=c2.text_input("Domaine d’expertise",value=selected_profile.get("domaine_expertise") or "",key=f"researcher_profile_{selected_profile_id or 'new'}_expertise"); profile_keywords=c3.text_input("Mots-clés du chercheur",value=selected_profile.get("mots_cles") or "",key=f"researcher_profile_{selected_profile_id or 'new'}_keywords")
         c1,c2,c3=st.columns(3)
-        email=c1.text_input("E-mail"); telephone=c2.text_input("Téléphone"); orcid=c3.text_input("ORCID")
-        bio=st.text_area("Biographie courte")
-        profil=st.text_area("Profil scientifique complet")
-        photo=drive_link_input("Photo / portrait",key="valorization_profile_photo")
-        cv=drive_link_input("CV / dossier professionnel",key="valorization_profile_cv")
-        profile_link=drive_link_input("Page institutionnelle / ORCID",key="valorization_profile_link")
-        profile_notes=st.text_area("Observations sur le profil")
+        email=c1.text_input("E-mail",value=selected_profile.get("email") or "",key=f"researcher_profile_{selected_profile_id or 'new'}_email"); telephone=c2.text_input("Téléphone",value=selected_profile.get("telephone") or "",key=f"researcher_profile_{selected_profile_id or 'new'}_telephone"); orcid=c3.text_input("ORCID",value=selected_profile.get("ORCID") or "",key=f"researcher_profile_{selected_profile_id or 'new'}_orcid")
+        bio=st.text_area("Biographie courte",value=selected_profile.get("biographie") or "",key=f"researcher_profile_{selected_profile_id or 'new'}_bio")
+        profil=st.text_area("Profil scientifique complet",value=selected_profile.get("profil_complet") or "",key=f"researcher_profile_{selected_profile_id or 'new'}_complete")
+        photo=st.text_input("Photo / portrait (lien)",value=selected_profile.get("photo") or "",key=f"researcher_profile_{selected_profile_id or 'new'}_photo")
+        cv=st.text_input("CV / dossier professionnel (lien)",value=selected_profile.get("cv_fichier") or "",key=f"researcher_profile_{selected_profile_id or 'new'}_cv")
+        profile_link=st.text_input("Page institutionnelle / ORCID",value=selected_profile.get("lien_profil") or "",key=f"researcher_profile_{selected_profile_id or 'new'}_link")
+        profile_notes=st.text_area("Observations sur le profil",value=selected_profile.get("observations") or "",key=f"researcher_profile_{selected_profile_id or 'new'}_notes")
         actions=[]
         if action_count:
-            st.markdown("### Documents de valorisation")
+            st.markdown("### Actions de valorisation")
             for i in range(int(action_count)):
                 n=i+1
                 with st.container(border=True):
-                    st.markdown(f"#### Document {n}")
+                    st.markdown(f"#### Action de valorisation {n}")
                     c1,c2,c3=st.columns(3)
                     title=c1.text_input("Titre du document *",key=f"valorization_title_{n}")
                     authors=c2.text_input("Auteur(s)",key=f"valorization_authors_{n}")
@@ -4067,22 +4137,26 @@ def render_researchers():
                     state=c1.selectbox("État",["Disponible","En préparation","À vérifier","Archivé"],key=f"valorization_state_{n}")
                     doc_format=c2.selectbox("Format",["Papier","Numérique","Papier + numérique","Autre"],key=f"valorization_format_{n}")
                     summary=st.text_area("Résumé / description",key=f"valorization_summary_{n}")
-                    link=drive_link_input("Lien du document / Google Drive",key=f"valorization_document_link_{n}")
+                    link=st.text_input("Lien / référence de l’action",key=f"valorization_document_link_{n}")
                     notes=st.text_area("Observations sur le document",key=f"valorization_notes_{n}")
                     actions.append({"title":title,"authors":authors,"year":year,"type":doc_type,"domain":domain,"theme":theme,"keywords":keywords,"state":state,"format":doc_format,"summary":summary,"link":link,"notes":notes})
-        save=st.form_submit_button("💾 Enregistrer le profil et ses documents",type="primary",use_container_width=True)
+        save=st.form_submit_button("💾 Enregistrer le profil et ses actions de valorisation",type="primary",use_container_width=True)
     if save:
         if not nom.strip():
             st.error("Le nom du chercheur est obligatoire.")
         elif any(not action["title"].strip() for action in actions):
             st.error("Renseignez le titre de chaque document de valorisation.")
         else:
-            researcher_id=q("INSERT INTO researcher_profiles(nom,prenom,grade_fonction,unite_laboratoire,domaine_expertise,mots_cles,biographie,profil_complet,email,telephone,ORCID,photo,cv_fichier,lien_profil,observations) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?) RETURNING id",(nom.strip(),prenom,fonction,unite,expertise,profile_keywords,bio,profil,email,telephone,orcid,photo,cv,profile_link,profile_notes))
+            if selected_profile_id:
+                q("UPDATE researcher_profiles SET nom=?,prenom=?,grade_fonction=?,unite_laboratoire=?,domaine_expertise=?,mots_cles=?,biographie=?,profil_complet=?,email=?,telephone=?,ORCID=?,photo=?,cv_fichier=?,lien_profil=?,observations=? WHERE id=?",(nom.strip(),prenom,fonction,unite,expertise,profile_keywords,bio,profil,email,telephone,orcid,photo,cv,profile_link,profile_notes,selected_profile_id))
+                researcher_id=selected_profile_id
+            else:
+                researcher_id=q("INSERT INTO researcher_profiles(nom,prenom,grade_fonction,unite_laboratoire,domaine_expertise,mots_cles,biographie,profil_complet,email,telephone,ORCID,photo,cv_fichier,lien_profil,observations) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?) RETURNING id",(nom.strip(),prenom,fonction,unite,expertise,profile_keywords,bio,profil,email,telephone,orcid,photo,cv,profile_link,profile_notes))
             for action in actions:
                 valorization_id=q("""INSERT INTO researcher_valorization(titre,auteurs,annee,type_document,domaine,thematique,mots_cles,etat,format_document,resume,date_action,type_valorisation,support,lien,observations)
                     VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?) RETURNING id""",(action["title"].strip(),action["authors"],action["year"],action["type"],action["domain"],action["theme"],action["keywords"],action["state"],action["format"],action["summary"],str(date.today()),action["type"],action["format"],action["link"],action["notes"]))
                 q("INSERT INTO researcher_valorization_researchers(valorization_id,researcher_id) VALUES(?,?) ON CONFLICT DO NOTHING",(valorization_id,researcher_id))
-            st.success(f"Fiche de {nom} enregistrée avec {len(actions)} document(s) de valorisation.")
+            st.success(f"Profil de {nom} enregistré / mis à jour avec {len(actions)} nouvelle(s) action(s) de valorisation.")
             st.rerun()
 
     st.markdown("### Chercheurs enregistrés")
@@ -5235,6 +5309,6 @@ elif page == "👤 Profil":
 elif page == "📊 Rapports & exports":
     render_reports()
 
-st.caption("ISRA • CRA — IST et Communication | Organisation : Communication • Documentations (Catalogue documentaire unifié, Consultations, Personnes, Prêts et retours) • Résultats scientifiques (publications et notes) | Formats : PDF • Excel • CSV")
+st.caption("ISRA • CRA — Plateforme de gestion | Organisation : Communication • Documentations (Catalogue documentaire unifié, Consultations, Personnes, Prêts et retours) • Résultats scientifiques (publications et notes) | Formats : PDF • Excel • CSV")
 
 
