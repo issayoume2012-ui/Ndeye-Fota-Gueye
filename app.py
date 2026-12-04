@@ -3092,7 +3092,7 @@ def _ask_gemini(question, context, history):
     api_key = _assistant_gemini_key()
     if not api_key:
         raise RuntimeError("La clé Gemini n'est pas configurée. Ajoutez GEMINI_API_KEY dans les secrets Streamlit.")
-    model = (os.getenv("GEMINI_MODEL", "gemini-2.5-flash-lite") or "gemini-2.5-flash-lite").strip()
+    model = (os.getenv("GEMINI_MODEL", "gemini-3.5-flash-lite") or "gemini-3.5-flash-lite").strip()
     if isinstance(context, dict) and context.get("source") == "document_joint":
         coverage_instruction = "Un fichier PDF ou Word a été joint. Appuie-toi d'abord sur son texte extrait et sur les données explicitement présentes dans le contexte. Ne complète jamais les champs manquants par supposition ; écris « Non renseigné » si l'information est absente. "
     elif isinstance(context, dict) and context.get("source") == "Agrégations calculées localement sur toutes les lignes trouvées":
@@ -3296,8 +3296,9 @@ def _gemini_metadata_json_cached(prompt, api_key, model):
         },
     }).encode("utf-8")
 
-    # Les modèles de secours sont facultatifs et configurables sans modifier le code.
-    # Exemple dans les secrets Streamlit : GEMINI_FALLBACK_MODELS = "gemini-2.5-flash-lite,gemini-2.5-flash"
+    # Les modèles de secours sont configurables dans les secrets Streamlit.
+    # Le modèle actuellement recommandé par Google est aussi ajouté automatiquement
+    # afin qu'une ancienne configuration (par ex. gemini-2.5-flash) ne bloque pas l'extraction.
     fallback_value = os.getenv("GEMINI_FALLBACK_MODELS", "")
     try:
         if not fallback_value and hasattr(st, "secrets"):
@@ -3305,11 +3306,14 @@ def _gemini_metadata_json_cached(prompt, api_key, model):
     except Exception:
         fallback_value = ""
     configured_fallbacks = [m.strip() for m in str(fallback_value).split(",") if m.strip()]
-    # Repli intégré : si le modèle principal n'est pas disponible, essayer les variantes Flash courantes.
-    if not configured_fallbacks:
-        configured_fallbacks = ["gemini-2.5-flash-lite", "gemini-2.5-flash"]
+    # Toujours inclure le modèle recommandé en secours, même si les secrets contiennent
+    # encore un ancien modèle devenu indisponible pour les nouveaux utilisateurs.
+    built_in_fallbacks = ["gemini-3.5-flash-lite"]
     models = []
-    for candidate in [model] + configured_fallbacks:
+    for candidate in [model] + configured_fallbacks + built_in_fallbacks:
+        candidate = candidate.strip()
+        if candidate.startswith("models/"):
+            candidate = candidate[len("models/"):].strip()
         if candidate and candidate not in models:
             models.append(candidate)
     retryable_statuses = {429, 500, 502, 503, 504}
@@ -3404,7 +3408,7 @@ def _extract_metadata_with_ai(prompt):
     api_key = _assistant_gemini_key()
     if not api_key:
         raise RuntimeError("La clé Gemini n'est pas configurée. Ajoutez GEMINI_API_KEY dans les secrets Streamlit.")
-    model = (os.getenv("GEMINI_MODEL", "gemini-2.5-flash-lite") or "gemini-2.5-flash-lite").strip()
+    model = (os.getenv("GEMINI_MODEL", "gemini-3.5-flash-lite") or "gemini-3.5-flash-lite").strip()
     return _gemini_metadata_json_cached(prompt, api_key, model)
 
 def render_ai_assistant():
