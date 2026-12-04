@@ -3460,7 +3460,7 @@ def _extract_metadata_with_ai(prompt, fallback_text="", fallback_fields=None):
             if fallback_text and fallback_fields:
                 local_values = _local_document_metadata(fallback_text, fallback_fields)
                 if any(str(value).strip() for value in local_values.values()):
-                    st.warning("Gemini n’a pas répondu après plusieurs tentatives. Les informations clairement repérées dans le document ont été préremplies localement; vérifiez-les avant l’enregistrement.")
+                    local_values["_local_fallback"] = True
                     return local_values
             raise RuntimeError(
                 f"Les modèles Gemini {model} et {fallback_model} n’ont pas répondu. "
@@ -4185,13 +4185,17 @@ def render_documentations():
     mode=st.radio("Document concerné",["Choisir dans le catalogue existant","Créer une nouvelle fiche documentaire"],horizontal=True,key="doc_item_mode")
     if mode.startswith("Créer"):
         st.markdown("**🤖 Préremplir la fiche à partir d’un PDF ou Word**")
-        with st.form("documentation_ai_source_form"):
-            doc_source=st.file_uploader("Joindre le document (PDF ou Word .docx)",type=["pdf","docx"],key="doc_ai_source_file",help="25 Mo maximum. Le texte extrait est mis en cache pour éviter les lectures répétées.")
-            doc_instruction=st.text_input("Consigne à l’IA (facultatif)",value="Extrais les métadonnées bibliographiques sans rien inventer.",key="doc_ai_instruction")
-            # Un formulaire Streamlit ne relance pas l'application à la sélection du fichier.
-            # Ne pas désactiver le bouton sur doc_source : cela crée un blocage permanent.
-            doc_extract=st.form_submit_button("✨ Extraire et remplir la fiche documentaire")
-        if doc_extract and doc_source is not None:
+        doc_source=st.file_uploader("Joindre le document (PDF ou Word .docx)",type=["pdf","docx"],key="doc_ai_source_file",help="Le préremplissage démarre dès que vous joignez le fichier. PDF texte ou DOCX, 25 Mo maximum.")
+        doc_instruction=st.text_input("Consigne à l’IA (facultatif)",value="Extrais les métadonnées bibliographiques sans rien inventer.",key="doc_ai_instruction")
+        doc_processed_key="doc_ai_processed_file_hash"
+        if doc_source is None:
+            st.session_state.pop(doc_processed_key,None)
+            doc_hash=""
+        else:
+            doc_hash=hashlib.sha256(doc_source.getvalue()).hexdigest()
+        doc_extract=st.button("🔁 Relancer l’extraction documentaire",key="doc_ai_retry_extract",disabled=doc_source is None,type="secondary")
+        if doc_source is not None and (st.session_state.get(doc_processed_key)!=doc_hash or doc_extract):
+            st.session_state[doc_processed_key]=doc_hash
             try:
                 doc_text=_extract_uploaded_ai_document(doc_source)
                 if not doc_text.strip(): raise RuntimeError("Aucun texte exploitable ; OCR requis pour un PDF scanné.")
@@ -4203,6 +4207,7 @@ def render_documentations():
                 with st.spinner("Extraction des métadonnées bibliographiques…"):
                     vals=_extract_metadata_with_ai(doc_prompt, fallback_text=doc_text, fallback_fields=doc_fields)
                 if not isinstance(vals, dict): raise RuntimeError("La réponse IA n'est pas structurée en champs bibliographiques.")
+                local_fallback=bool(vals.pop("_local_fallback",False))
                 for fld in doc_fields:
                     val=vals.get(fld,"")
                     if fld=="annee":
@@ -4220,11 +4225,11 @@ def render_documentations():
                     if fld=="etat" and val not in ["Bon","Moyen","À restaurer","Endommagé"]: val="Bon"
                     if fld=="format_document" and val not in ["Papier","Numérique","Papier + numérique"]: val="Papier"
                     st.session_state[f"doc_new_{target_key}"]=val
-                st.session_state["doc_ai_prefill_notice"]=f"Fiche préremplie à partir de {doc_source.name}. Vérifiez les données."
+                st.session_state["doc_ai_prefill_notice"]=f"Fiche préremplie à partir de {doc_source.name}. Vérifiez les données." + (" Préremplissage local partiel : seules les informations explicitement repérées ont été reprises." if local_fallback else "")
                 st.rerun()
-            except Exception as exc: st.error(f"Extraction impossible : {exc}")
-        elif doc_extract:
-            st.error("Joignez d’abord un document PDF ou Word .docx.")
+            except Exception as exc:
+                st.session_state["doc_ai_prefill_notice"]=""
+                st.error(f"Extraction impossible : {exc}")
         if st.session_state.get("doc_ai_prefill_notice"): st.success(st.session_state["doc_ai_prefill_notice"])
     with st.form("documentation_complete_form"):
 
@@ -4673,23 +4678,33 @@ def _scientific_record_manager(table, type_column, type_value, key_prefix):
 
 
 def _scientific_document_prefill(form_prefix, expected_type):
-    """Formulaire d'import compact : le fichier n'est traité qu'après validation."""
+    """Préremplit la fiche dès qu’un nouveau fichier est joint."""
     st.markdown("**🤖 Remplir cette fiche avec un document**")
-    with st.form(f"{form_prefix}_source_upload_form", clear_on_submit=False):
-        upload = st.file_uploader(
-            "Joindre le document source (PDF ou Word .docx)", type=["pdf", "docx"],
-            key=f"{form_prefix}_source_file",
-            help="PDF texte ou DOCX. Taille maximale : 25 Mo. Le fichier est lu une seule fois puis son extraction est mise en cache."
-        )
-        instruction = st.text_input(
-            "Consigne à l’IA (facultatif)",
-            value="Extrais les informations nécessaires et remplis les champs de la fiche.",
-            key=f"{form_prefix}_source_instruction"
-        )
-        # La sélection d'un fichier dans un formulaire ne provoque pas de rerun ;
-        # le bouton doit rester cliquable pour soumettre fichier et consigne ensemble.
-        extract_clicked = st.form_submit_button("✨ Extraire et remplir les champs", type="secondary")
-    if extract_clicked and upload is not None:
+    upload = st.file_uploader(
+        "Joindre le document source (PDF ou Word .docx)", type=["pdf", "docx"],
+        key=f"{form_prefix}_source_file",
+        help="Le préremplissage démarre dès que vous joignez le fichier. PDF texte ou DOCX, 25 Mo maximum."
+    )
+    instruction = st.text_input(
+        "Consigne à l’IA (facultatif)",
+        value="Extrais les informations nécessaires et remplis les champs de la fiche.",
+        key=f"{form_prefix}_source_instruction"
+    )
+    processed_key = f"{form_prefix}_processed_file_hash"
+    if upload is None:
+        st.session_state.pop(processed_key, None)
+        upload_hash = ""
+    else:
+        upload_hash = hashlib.sha256(upload.getvalue()).hexdigest()
+    extract_clicked = st.button(
+        "🔁 Relancer l’extraction", key=f"{form_prefix}_retry_extract",
+        disabled=upload is None, type="secondary"
+    )
+    should_extract = bool(upload is not None and (
+        st.session_state.get(processed_key) != upload_hash or extract_clicked
+    ))
+    if should_extract:
+        st.session_state[processed_key] = upload_hash
         try:
             text = _extract_uploaded_ai_document(upload)
             if not text.strip():
@@ -4707,6 +4722,7 @@ def _scientific_document_prefill(form_prefix, expected_type):
                 values = _extract_metadata_with_ai(task, fallback_text=text, fallback_fields=fields)
             if not isinstance(values, dict):
                 raise RuntimeError("L’IA n’a pas retourné les champs structurés attendus.")
+            local_fallback = bool(values.pop("_local_fallback", False))
             for field in fields:
                 value = values.get(field, "")
                 if field == "annee":
@@ -4717,15 +4733,15 @@ def _scientific_document_prefill(form_prefix, expected_type):
                 else: value = str(value)
                 if field == "statut" and value not in {"Disponible", "En préparation", "Archivé"}: value = "Disponible"
                 st.session_state[f"{form_prefix}_{field}"] = value
-            st.session_state[f"{form_prefix}_prefill_notice"] = f"Champs extraits de {upload.name}. Vérifiez puis enregistrez."
+            st.session_state[f"{form_prefix}_prefill_notice"] = f"Champs extraits de {upload.name}. Vérifiez puis enregistrez." + (" Préremplissage local partiel : seules les informations explicitement repérées ont été reprises." if local_fallback else "")
             st.rerun()
         except Exception as exc:
+            st.session_state[f"{form_prefix}_prefill_notice"] = ""
             st.error(f"Extraction impossible : {exc}")
-    elif extract_clicked:
-        st.error("Joignez d’abord un document PDF ou Word .docx.")
     notice = st.session_state.get(f"{form_prefix}_prefill_notice")
-    if notice: st.success(notice)
-    st.caption("L’IA préremplit uniquement les champs ; elle n’enregistre rien automatiquement.")
+    if notice:
+        st.success(notice)
+    st.caption("Le fichier est extrait automatiquement à la jonction. Vérifiez les champs préremplis puis enregistrez la fiche.")
 
 
 def render_scientific_results():
