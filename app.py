@@ -3187,12 +3187,10 @@ def _ask_gemini(question, context, history):
 
 
 
-def _extract_uploaded_ai_document(uploaded_file):
-    """Extrait le texte d'un PDF ou DOCX. Plusieurs moteurs PDF sont essayés."""
-    if uploaded_file is None:
-        return ""
-    name = (uploaded_file.name or "").lower()
-    raw = uploaded_file.getvalue()
+@st.cache_data(ttl=3600, max_entries=24, show_spinner=False)
+def _extract_document_bytes_cached(raw, name):
+    """Extraction mise en cache par contenu : évite de relire un gros fichier à chaque rerun."""
+    name = (name or "").lower()
     if name.endswith(".pdf"):
         extraction_errors = []
         engine_available = False
@@ -3268,6 +3266,14 @@ def _extract_uploaded_ai_document(uploaded_file):
         ns = {"w": "http://schemas.openxmlformats.org/wordprocessingml/2006/main"}
         return "\n".join("".join(node.itertext()) for node in root.findall(".//w:p", ns))[:60000]
     raise RuntimeError("Format non pris en charge. Joignez un PDF ou un document Word .docx.")
+
+def _extract_uploaded_ai_document(uploaded_file):
+    if uploaded_file is None:
+        return ""
+    raw = uploaded_file.getvalue()
+    if len(raw) > 25 * 1024 * 1024:
+        raise RuntimeError("Le fichier dépasse 25 Mo. Réduisez sa taille avant de le joindre.")
+    return _extract_document_bytes_cached(raw, uploaded_file.name or "document")
 
 def render_ai_assistant():
     if not CURRENT_USER:
@@ -3984,12 +3990,55 @@ def render_documentations():
     # Le choix de mode doit rester hors du formulaire Streamlit : ainsi, sélectionner
     # « Créer » déclenche immédiatement un rerun et affiche les champs du document.
     mode=st.radio("Document concerné",["Choisir dans le catalogue existant","Créer une nouvelle fiche documentaire"],horizontal=True,key="doc_item_mode")
+    if mode.startswith("Créer"):
+        st.markdown("**🤖 Préremplir la fiche à partir d’un PDF ou Word**")
+        with st.form("documentation_ai_source_form"):
+            doc_source=st.file_uploader("Joindre le document (PDF ou Word .docx)",type=["pdf","docx"],key="doc_ai_source_file",help="25 Mo maximum. Le texte extrait est mis en cache pour éviter les lectures répétées.")
+            doc_instruction=st.text_input("Consigne à l’IA (facultatif)",value="Extrais les métadonnées bibliographiques sans rien inventer.",key="doc_ai_instruction")
+            doc_extract=st.form_submit_button("✨ Extraire et remplir la fiche documentaire",disabled=doc_source is None)
+        if doc_extract and doc_source is not None:
+            try:
+                doc_text=_extract_uploaded_ai_document(doc_source)
+                if not doc_text.strip(): raise RuntimeError("Aucun texte exploitable ; OCR requis pour un PDF scanné.")
+                doc_fields=["titre","auteurs","annee","type_document","domaine","thematique","inventaire","cote","isbn","editeur","localisation","mots_cles","exemplaires","disponibles","etat","format_document","resume","observations"]
+                doc_prompt=("À partir du texte fourni, retourne UNIQUEMENT un JSON valide avec exactement ces clés : "+", ".join(doc_fields)+". "
+                    "Ne complète aucune donnée absente par supposition. Année = null si absente; nombre d’exemplaires et disponibles = 1 par défaut uniquement si non précisés; état = Bon et format = Papier uniquement si le document est manifestement un ouvrage papier, sinon chaîne vide. "
+                    "Type parmi Livre, Article scientifique, Rapport, Mémoire, Thèse, Document technique, Publication scientifique, Brochure, Revue, Autre. "
+                    f"Consigne : {doc_instruction}\n\nTEXTE SOURCE :\n{doc_text[:30000]}")
+                with st.spinner("Lecture et classement du document…"):
+                    raw_doc=_ask_gemini(doc_prompt,{"source":"document_joint","document":doc_source.name},[])
+                cleaned_doc=re.sub(r"^```(?:json)?\s*|\s*```$","",raw_doc.strip(),flags=re.IGNORECASE)
+                match_doc=re.search(r"\{.*\}",cleaned_doc,flags=re.DOTALL)
+                if not match_doc: raise RuntimeError("Réponse IA non structurée.")
+                vals=json.loads(match_doc.group(0))
+                for fld in doc_fields:
+                    val=vals.get(fld,"")
+                    if fld=="annee":
+                        try: val=int(val) if val not in (None,"") else date.today().year
+                        except (ValueError,TypeError): val=date.today().year
+                        val=max(1900,min(2100,val))
+                    elif fld in ("exemplaires","disponibles"):
+                        try: val=max(0,int(val)) if val not in (None,"") else 1
+                        except (ValueError,TypeError): val=1
+                    elif val is None: val=""
+                    else: val=str(val)
+                    aliases={"annee":"year","type_document":"type","thematique":"theme","exemplaires":"copies","disponibles":"available","etat":"state","format_document":"format","resume":"summary","observations":"observations"}
+                    target_key=aliases.get(fld,fld)
+                    if fld=="type_document" and val not in ["Livre","Article scientifique","Rapport","Mémoire","Thèse","Document technique","Publication scientifique","Brochure","Revue","Autre"]: val="Autre"
+                    if fld=="etat" and val not in ["Bon","Moyen","À restaurer","Endommagé"]: val="Bon"
+                    if fld=="format_document" and val not in ["Papier","Numérique","Papier + numérique"]: val="Papier"
+                    st.session_state[f"doc_new_{target_key}"]=val
+                st.session_state["doc_ai_prefill_notice"]=f"Fiche préremplie à partir de {doc_source.name}. Vérifiez les données."
+                st.rerun()
+            except Exception as exc: st.error(f"Extraction impossible : {exc}")
+        if st.session_state.get("doc_ai_prefill_notice"): st.success(st.session_state["doc_ai_prefill_notice"])
     with st.form("documentation_complete_form"):
+
         selected_item=st.selectbox("📚 Document du catalogue",list(item_options),key="doc_existing_item") if mode.startswith("Choisir") and item_options else None
         if mode.startswith("Choisir") and not item_options:
             st.info("Le catalogue est vide : choisissez « Créer une nouvelle fiche documentaire ».")
         # Les champs de création restent repliés et ne s'affichent que pour un nouveau document.
-        titre=auteurs=annee=type_doc=domaine=thematique=inventaire=cote=isbn=editeur=localisation=keywords=exemplaires=disponibles=etat=format_doc=resume=lien=observations_doc=None
+        titre=auteurs=annee=type_doc=domaine=thematique=inventaire=cote=isbn=editeur=localisation=keywords=exemplaires=disponibles=etat=format_doc=resume=lien=observations_doc=doc_file=None
         if mode.startswith("Créer"):
             with st.expander("➕ Détails du nouveau document — remplir la fiche",expanded=True):
                 st.markdown("### Informations du document")
@@ -4008,7 +4057,8 @@ def render_documentations():
                 etat=c1.selectbox("État",["Bon","Moyen","À restaurer","Endommagé"],key="doc_new_state"); format_doc=c2.selectbox("Format",["Papier","Numérique","Papier + numérique"],key="doc_new_format")
                 resume=st.text_area("Résumé / description",key="doc_new_summary")
                 lien=google_drive_link_input("Lien du document / Google Drive",key="documentation_complete_link")
-                observations_doc=st.text_area("Observations sur le document",key="doc_new_notes")
+                observations_doc=st.text_area("Observations sur le document",key="doc_new_observations")
+                doc_file=st.file_uploader("Joindre le fichier PDF ou Word (.pdf, .docx)",type=["pdf","docx"],key="doc_new_attachment",help="Le fichier sera conservé dans le stockage sécurisé lors de l’enregistrement.")
         consultation_values=[]
         for i in range(int(consultation_count)):
             n=i+1
@@ -4044,7 +4094,8 @@ def render_documentations():
         elif invalid_due: st.error("Chaque date de retour prévue doit être postérieure ou égale à la date du prêt.")
         else:
             if creating:
-                item_id=q("INSERT INTO library_items(inventaire,cote,isbn,titre,auteurs,editeur,annee,type_document,domaine,thematique,mots_cles,exemplaires,disponibles,localisation,etat,format_document,resume,lien,observations) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?) RETURNING id",(inventaire or None,cote,isbn,titre.strip(),auteurs,editeur,annee,type_doc,domaine,thematique,keywords,exemplaires,disponibles,localisation,etat,format_doc,resume,lien,observations_doc))
+                stored_doc_file=save_uploaded(doc_file,"documentations") if doc_file is not None else ""
+                item_id=q("INSERT INTO library_items(inventaire,cote,isbn,titre,auteurs,editeur,annee,type_document,domaine,thematique,mots_cles,exemplaires,disponibles,localisation,etat,format_document,resume,fichier,lien,observations) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?) RETURNING id",(inventaire or None,cote,isbn,titre.strip(),auteurs,editeur,annee,type_doc,domaine,thematique,keywords,exemplaires,disponibles,localisation,etat,format_doc,resume,stored_doc_file,lien,observations_doc))
             else:
                 item_id=existing_id
             for row in consultation_values:
@@ -4086,8 +4137,10 @@ def render_documentations():
         st.info("Aucun document ne correspond à cette recherche.")
         st.dataframe(items,use_container_width=True,hide_index=True,column_config={"lien":st.column_config.LinkColumn("Lien",display_text="Ouvrir ↗")})
         return
-    selected=st.selectbox("Consulter une fiche complète",list(choices),key="documentation_complete_selector")
-    item_id=choices[selected]
+    item_ids=list(choices.values())
+    def _doc_choice_label(doc_id):
+        return next((label for label, value in choices.items() if value == doc_id), f"Document ID {doc_id}")
+    item_id=st.selectbox("Consulter une fiche complète",item_ids,format_func=_doc_choice_label,key="documentation_complete_selector_id")
     item=df("SELECT * FROM library_items WHERE id=?",(item_id,)).iloc[0].to_dict()
     operations=df("""SELECT 'Consultation' AS operation,c.id,c.date_consultation::text AS date,COALESCE(TRIM(COALESCE(p.prenom,'')||' '||COALESCE(p.nom,'')),'Personne non précisée') AS personne,COALESCE(p.fonction,'') AS fonction,COALESCE(p.email,'') AS email,COALESCE(p.telephone,'') AS telephone,COALESCE(p.localite,'') AS lieu_origine,c.observations FROM consultations c LEFT JOIN people p ON p.id=c.person_id WHERE c.item_id=? UNION ALL SELECT 'Prêt',l.id,l.date_emprunt::text,COALESCE(TRIM(COALESCE(p.prenom,'')||' '||COALESCE(p.nom,'')),'Personne non précisée'),COALESCE(p.fonction,''),COALESCE(p.email,''),COALESCE(p.telephone,''),COALESCE(p.localite,''),COALESCE(l.statut,'')||' — retour prévu '||l.date_retour_prevue::text||' — retour réel '||COALESCE(l.date_retour_reelle::text,'non retourné')||' — '||COALESCE(l.observations,'') FROM loans l LEFT JOIN people p ON p.id=l.person_id WHERE l.item_id=? ORDER BY date DESC""",(item_id,item_id))
     st.markdown(f"#### {item.get('titre')} — {len(operations)} suivi(s)")
@@ -4115,6 +4168,7 @@ def render_documentations():
             edit_copies=c1.number_input("Nombre d’exemplaires",1,10000,value=int(item.get("exemplaires") or 1))
             edit_available=c2.number_input("Exemplaires disponibles",0,10000,value=int(item.get("disponibles") or 0))
             edit_summary=st.text_area("Résumé / description",value=item.get("resume") or "")
+            edit_file=st.file_uploader("Remplacer / joindre le fichier PDF ou Word",type=["pdf","docx"],key=f"documentation_edit_file_{item_id}")
             edit_link=google_drive_link_input("Lien / référence web / document Drive",value=item.get("lien") or "",key=f"documentation_edit_link_{item_id}")
             edit_notes=st.text_area("Observations",value=item.get("observations") or "")
             edit_saved=st.form_submit_button("💾 Enregistrer les modifications",type="primary",use_container_width=True)
@@ -4124,7 +4178,8 @@ def render_documentations():
             elif edit_available>edit_copies:
                 st.error("Les exemplaires disponibles ne peuvent pas dépasser le nombre total.")
             else:
-                q("UPDATE library_items SET titre=?,auteurs=?,annee=?,type_document=?,domaine=?,thematique=?,mots_cles=?,editeur=?,localisation=?,isbn=?,exemplaires=?,disponibles=?,resume=?,lien=?,observations=? WHERE id=?",(edit_title.strip(),edit_authors,int(edit_year),edit_type,edit_domain,edit_theme,edit_keywords,edit_publisher,edit_location,edit_isbn,int(edit_copies),int(edit_available),edit_summary,edit_link,edit_notes,item_id))
+                new_file_ref=save_uploaded(edit_file,"documentations") if edit_file is not None else item.get("fichier")
+                q("UPDATE library_items SET titre=?,auteurs=?,annee=?,type_document=?,domaine=?,thematique=?,mots_cles=?,editeur=?,localisation=?,isbn=?,exemplaires=?,disponibles=?,resume=?,fichier=?,lien=?,observations=? WHERE id=?",(edit_title.strip(),edit_authors,int(edit_year),edit_type,edit_domain,edit_theme,edit_keywords,edit_publisher,edit_location,edit_isbn,int(edit_copies),int(edit_available),edit_summary,new_file_ref,edit_link,edit_notes,item_id))
                 st.success("Fiche documentaire mise à jour.")
                 st.rerun()
     st.dataframe(items,use_container_width=True,hide_index=True,column_config={"lien":st.column_config.LinkColumn("Lien",display_text="Ouvrir ↗")})
@@ -4385,26 +4440,29 @@ def _scientific_record_manager(table, type_column, type_value, key_prefix):
     if rows.empty:
         return
     st.markdown("#### ✏️ Modifier ou supprimer une fiche enregistrée")
-    opts={f"{r.titre} — {r.auteurs or 'Auteur non précisé'} ({r.annee or 'année inconnue'}) — ID {r.id}":int(r.id) for r in rows.itertuples()}
-    chosen=st.selectbox("Fiche à gérer",list(opts),key=f"{key_prefix}_manage_select")
-    rid=opts[chosen]
-    record=df(f"SELECT * FROM {table} WHERE id=?",(rid,)).iloc[0].to_dict()
-    with st.form(f"{key_prefix}_edit_form"):
+    record_ids=[int(x) for x in rows["id"].tolist()]
+    def _record_label(record_id):
+        r=rows.loc[rows["id"]==record_id].iloc[0]
+        return f"{r['titre']} — {r['auteurs'] or 'Auteur non précisé'} ({r['annee'] or 'année inconnue'}) — ID {record_id}"
+    rid=st.selectbox("Fiche à gérer",record_ids,format_func=_record_label,key=f"{key_prefix}_manage_select_id")
+    record=df(f"SELECT * FROM {table} WHERE id=?",(int(rid),)).iloc[0].to_dict()
+    widget_suffix=f"_{int(rid)}"
+    with st.form(f"{key_prefix}_edit_form_{int(rid)}"):
         c1,c2,c3=st.columns(3)
-        titre=c1.text_input("Titre *",value=record.get("titre") or "",key=f"{key_prefix}_edit_title")
-        auteurs=c2.text_input("Auteur(s)",value=record.get("auteurs") or "",key=f"{key_prefix}_edit_authors")
-        annee=c3.number_input("Année",1900,2100,value=int(record.get("annee") or date.today().year),key=f"{key_prefix}_edit_year")
+        titre=c1.text_input("Titre *",value=record.get("titre") or "",key=f"{key_prefix}_edit_title{widget_suffix}")
+        auteurs=c2.text_input("Auteur(s)",value=record.get("auteurs") or "",key=f"{key_prefix}_edit_authors{widget_suffix}")
+        annee=c3.number_input("Année",1900,2100,value=int(record.get("annee") or date.today().year),key=f"{key_prefix}_edit_year{widget_suffix}")
         c1,c2,c3=st.columns(3)
-        domaine=c1.text_input("Domaine",value=record.get("domaine") or "",key=f"{key_prefix}_edit_domain")
-        projet=c2.text_input("Projet",value=record.get("projet") or "",key=f"{key_prefix}_edit_project")
-        public=c3.text_input("Public cible",value=record.get("public_cible") or "",key=f"{key_prefix}_edit_public")
-        resume=st.text_area("Résumé",value=record.get("resume") or "",key=f"{key_prefix}_edit_summary")
+        domaine=c1.text_input("Domaine",value=record.get("domaine") or "",key=f"{key_prefix}_edit_domain{widget_suffix}")
+        projet=c2.text_input("Projet",value=record.get("projet") or "",key=f"{key_prefix}_edit_project{widget_suffix}")
+        public=c3.text_input("Public cible",value=record.get("public_cible") or "",key=f"{key_prefix}_edit_public{widget_suffix}")
+        resume=st.text_area("Résumé",value=record.get("resume") or "",key=f"{key_prefix}_edit_summary{widget_suffix}")
         c1,c2,c3=st.columns(3)
-        mots=c1.text_input("Mots-clés",value=record.get("mots_cles") or "",key=f"{key_prefix}_edit_keywords")
-        reference=c2.text_input("Référence / DOI",value=record.get("reference") or "",key=f"{key_prefix}_edit_reference")
-        lien=c3.text_input("Lien",value=record.get("lien") or "",key=f"{key_prefix}_edit_link")
-        statut=st.selectbox("Statut",["Disponible","En préparation","À vérifier","Archivé"],index=["Disponible","En préparation","À vérifier","Archivé"].index(record.get("statut")) if record.get("statut") in ["Disponible","En préparation","À vérifier","Archivé"] else 0,key=f"{key_prefix}_edit_status")
-        observations=st.text_area("Observations",value=record.get("observations") or "",key=f"{key_prefix}_edit_notes")
+        mots=c1.text_input("Mots-clés",value=record.get("mots_cles") or "",key=f"{key_prefix}_edit_keywords{widget_suffix}")
+        reference=c2.text_input("Référence / DOI",value=record.get("reference") or "",key=f"{key_prefix}_edit_reference{widget_suffix}")
+        lien=c3.text_input("Lien",value=record.get("lien") or "",key=f"{key_prefix}_edit_link{widget_suffix}")
+        statut=st.selectbox("Statut",["Disponible","En préparation","À vérifier","Archivé"],index=["Disponible","En préparation","À vérifier","Archivé"].index(record.get("statut")) if record.get("statut") in ["Disponible","En préparation","À vérifier","Archivé"] else 0,key=f"{key_prefix}_edit_status{widget_suffix}")
+        observations=st.text_area("Observations",value=record.get("observations") or "",key=f"{key_prefix}_edit_notes{widget_suffix}")
         update=st.form_submit_button("💾 Enregistrer les modifications",type="primary")
     if update:
         if not titre.strip():
@@ -4414,26 +4472,28 @@ def _scientific_record_manager(table, type_column, type_value, key_prefix):
             st.success("Fiche scientifique mise à jour."); st.rerun()
     with st.expander("🗑️ Suppression définitive de cette fiche"):
         st.warning("Cette suppression est définitive. Vérifiez le titre et l'identifiant avant de confirmer.")
-        confirm=st.checkbox(f"Je confirme la suppression définitive de « {record.get('titre')} » (ID {rid}).",key=f"{key_prefix}_delete_confirm")
-        if st.button("Supprimer définitivement",key=f"{key_prefix}_delete_button",type="secondary",disabled=not confirm):
+        confirm=st.checkbox(f"Je confirme la suppression définitive de « {record.get('titre')} » (ID {rid}).",key=f"{key_prefix}_delete_confirm_{int(rid)}")
+        if st.button("Supprimer définitivement",key=f"{key_prefix}_delete_button_{int(rid)}",type="secondary",disabled=not confirm):
             q(f"DELETE FROM {table} WHERE id=?",(rid,))
             st.success("Fiche supprimée définitivement."); st.rerun()
 
 
 def _scientific_document_prefill(form_prefix, expected_type):
-    """Lit un PDF/DOCX et préremplit les champs scientifiques, sans enregistrer automatiquement."""
+    """Formulaire d'import compact : le fichier n'est traité qu'après validation."""
     st.markdown("**🤖 Remplir cette fiche avec un document**")
-    upload = st.file_uploader(
-        "Joindre le document source (PDF ou Word .docx)",
-        type=["pdf", "docx"], key=f"{form_prefix}_source_file",
-        help="Le document sert uniquement à extraire les informations de cette fiche. Vérifiez les champs avant l'enregistrement."
-    )
-    instruction = st.text_input(
-        "Consigne à l’IA (facultatif)",
-        value="Extrais les informations nécessaires et remplis les champs de la fiche.",
-        key=f"{form_prefix}_source_instruction"
-    )
-    if st.button("✨ Extraire et remplir les champs", key=f"{form_prefix}_extract", type="secondary", disabled=upload is None):
+    with st.form(f"{form_prefix}_source_upload_form", clear_on_submit=False):
+        upload = st.file_uploader(
+            "Joindre le document source (PDF ou Word .docx)", type=["pdf", "docx"],
+            key=f"{form_prefix}_source_file",
+            help="PDF texte ou DOCX. Taille maximale : 25 Mo. Le fichier est lu une seule fois puis son extraction est mise en cache."
+        )
+        instruction = st.text_input(
+            "Consigne à l’IA (facultatif)",
+            value="Extrais les informations nécessaires et remplis les champs de la fiche.",
+            key=f"{form_prefix}_source_instruction"
+        )
+        extract_clicked = st.form_submit_button("✨ Extraire et remplir les champs", type="secondary", disabled=upload is None)
+    if extract_clicked and upload is not None:
         try:
             text = _extract_uploaded_ai_document(upload)
             if not text.strip():
@@ -4442,43 +4502,35 @@ def _scientific_document_prefill(form_prefix, expected_type):
             task = (
                 f"Tu extrais les métadonnées d'un document destiné à la sous-rubrique « {expected_type} » du registre Résultats scientifiques CRA/ISRA. "
                 "Retourne UNIQUEMENT un objet JSON valide, sans markdown, avec exactement ces clés : " + ", ".join(fields) + ". "
-                "Règles : titre obligatoire si présent; auteurs fidèles au document; année de publication/soutenance/création et non l'année actuelle; "
-                "résumé fidèle; mots-clés séparés par des virgules; référence/DOI seulement si explicitement indiqué; lien vide si aucun lien fourni; "
-                "statut = Disponible uniquement si le document fourni est exploitable, sinon À vérifier; observations pour signaler ambiguïtés ou champs absents. "
-                "Ne déduis pas les noms, dates, projets, DOI ou autres faits. Pour toute information absente, utilise une chaîne vide; année = null. "
-                "Si plusieurs dates existent, choisis celle correspondant à la publication/soutenance. "
-                f"Consigne complémentaire : {instruction}\n\nDOCUMENT SOURCE :\n{text[:50000]}"
+                "Règles : retranscris fidèlement le document; année de publication/soutenance/création et non l'année actuelle; "
+                "résumé fidèle; mots-clés séparés par des virgules; référence/DOI seulement si explicitement indiqué; lien vide si aucun lien fourni. "
+                "Ne déduis aucun nom, date, projet, DOI ou fait. Information absente = chaîne vide; année absente = null. "
+                f"Consigne complémentaire : {instruction}\n\nDOCUMENT SOURCE :\n{text[:35000]}"
             )
-            with st.spinner("Lecture du document et extraction des champs…"):
+            with st.spinner("Extraction des informations du document…"):
                 raw = _ask_gemini(task, {"source": "document_joint", "document": upload.name}, [])
             cleaned = re.sub(r"^```(?:json)?\s*|\s*```$", "", raw.strip(), flags=re.IGNORECASE)
             match = re.search(r"\{.*\}", cleaned, flags=re.DOTALL)
             if not match:
-                raise RuntimeError("L’IA n’a pas retourné les champs structurés attendus. Réessayez avec un document plus lisible.")
+                raise RuntimeError("L’IA n’a pas retourné les champs structurés attendus.")
             values = json.loads(match.group(0))
             for field in fields:
                 value = values.get(field, "")
                 if field == "annee":
-                    try:
-                        value = int(value) if value not in (None, "", "Non renseigné") else date.today().year
-                        value = max(1900, min(2100, value))
-                    except (TypeError, ValueError):
-                        value = date.today().year
-                elif value is None:
-                    value = ""
-                else:
-                    value = str(value)
-                if field == "statut" and value not in {"Disponible", "En préparation", "Archivé"}:
-                    value = "Disponible"
+                    try: value = int(value) if value not in (None, "", "Non renseigné") else date.today().year
+                    except (TypeError, ValueError): value = date.today().year
+                    value = max(1900, min(2100, value))
+                elif value is None: value = ""
+                else: value = str(value)
+                if field == "statut" and value not in {"Disponible", "En préparation", "Archivé", "À vérifier"}: value = "À vérifier"
                 st.session_state[f"{form_prefix}_{field}"] = value
-            st.session_state[f"{form_prefix}_prefill_notice"] = f"Champs extraits de {upload.name}. Vérifiez les informations puis cliquez sur Enregistrer."
+            st.session_state[f"{form_prefix}_prefill_notice"] = f"Champs extraits de {upload.name}. Vérifiez puis enregistrez."
             st.rerun()
         except Exception as exc:
             st.error(f"Extraction impossible : {exc}")
     notice = st.session_state.get(f"{form_prefix}_prefill_notice")
-    if notice:
-        st.success(notice)
-    st.caption("L’IA ne sauvegarde rien automatiquement : elle préremplit le formulaire. Vous gardez le contrôle et validez l’enregistrement.")
+    if notice: st.success(notice)
+    st.caption("L’IA préremplit uniquement les champs ; elle n’enregistre rien automatiquement.")
 
 
 def render_scientific_results():
