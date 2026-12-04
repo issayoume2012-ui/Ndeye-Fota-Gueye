@@ -3293,6 +3293,30 @@ def _optional_year(value):
     return year if 1900 <= year <= 2100 else None
 
 
+def _metadata_value_to_text(value):
+    """Normalise les valeurs Gemini pour les champs texte Streamlit."""
+    if value is None:
+        return ""
+    if isinstance(value, list):
+        return ", ".join(part for item in value if (part := _metadata_value_to_text(item)))
+    if isinstance(value, dict):
+        return "; ".join(
+            f"{key}: {part}" for key, item in value.items()
+            if (part := _metadata_value_to_text(item))
+        )
+    value = str(value).strip()
+    if value.lower() in {"", "[]", "{}", "null", "none", "n/a", "non renseigné", "non renseigne"}:
+        return ""
+    if value.startswith(("[", "{")):
+        try:
+            parsed = json.loads(value)
+            if isinstance(parsed, (list, dict)):
+                return _metadata_value_to_text(parsed)
+        except (json.JSONDecodeError, TypeError):
+            pass
+    return value
+
+
 def _extract_uploaded_ai_document(uploaded_file):
     if uploaded_file is None:
         return ""
@@ -4223,6 +4247,43 @@ def render_documentations():
                 if not isinstance(vals, dict): raise RuntimeError("La réponse IA n'est pas structurée en champs bibliographiques.")
                 local_fallback=bool(vals.pop("_local_fallback",False))
                 for fld in doc_fields:
+                    vals[fld]=_metadata_value_to_text(vals.get(fld,""))
+                doc_completion_fields=[
+                    name for name in ("auteurs","domaine","thematique","inventaire","cote","isbn","editeur","localisation","mots_cles","resume","observations")
+                    if not vals.get(name)
+                ]
+                if doc_completion_fields and not local_fallback:
+                    completion_prompt=(
+                        "Complète uniquement les champs documentaires manquants suivants : "+", ".join(doc_completion_fields)+". "
+                        "Retourne un JSON valide avec exactement ces clés. Pour resume, rédige une synthèse fidèle de 3 à 5 phrases à partir du résumé, des objectifs, méthodes et résultats. "
+                        "Pour les autres champs, ne devine rien : si la valeur ne figure pas dans le document, écris « Non précisé dans le document ». "
+                        "Pour observations, écris une remarque réelle si le document en contient, sinon « Aucune observation particulière mentionnée dans le document ». Ne renvoie aucune valeur vide.\n\n"
+                        "DOCUMENT SOURCE :\n"+doc_text[:18000]
+                    )
+                    try:
+                        with st.spinner("Complétion des champs documentaires encore vides…"):
+                            completed=_extract_metadata_with_ai(completion_prompt,fallback_text=doc_text,fallback_fields=doc_completion_fields)
+                        if isinstance(completed,dict):
+                            completed.pop("_local_fallback",None)
+                            for name in doc_completion_fields:
+                                text_value=_metadata_value_to_text(completed.get(name,""))
+                                if text_value:
+                                    vals[name]=text_value
+                    except Exception:
+                        pass
+                local_metadata=_local_document_metadata(doc_text,doc_fields)
+                missing_defaults={
+                    "auteurs":"Non précisé dans le document", "domaine":"Non précisé dans le document",
+                    "thematique":"Non précisé dans le document", "inventaire":"Non précisé dans le document",
+                    "cote":"Non précisé dans le document", "isbn":"Non précisé dans le document",
+                    "editeur":"Non précisé dans le document", "localisation":"Non précisé dans le document",
+                    "mots_cles":"Non précisé dans le document", "resume":"Résumé non identifié dans le document",
+                    "observations":"Aucune observation particulière mentionnée dans le document",
+                }
+                for name,default_value in missing_defaults.items():
+                    if not vals.get(name):
+                        vals[name]=_metadata_value_to_text(local_metadata.get(name)) or default_value
+                for fld in doc_fields:
                     val=vals.get(fld,"")
                     if fld=="annee":
                         try: val=str(int(val)) if val not in (None,"") else ""
@@ -4231,15 +4292,15 @@ def render_documentations():
                     elif fld in ("exemplaires","disponibles"):
                         try: val=max(0,int(val)) if val not in (None,"") else 1
                         except (ValueError,TypeError): val=1
-                    elif val is None: val=""
-                    else: val=str(val)
+                    else: val=_metadata_value_to_text(val)
                     aliases={"titre":"title","auteurs":"authors","annee":"year","type_document":"type","domaine":"domain","thematique":"theme","inventaire":"inventory","editeur":"publisher","localisation":"location","mots_cles":"keywords","exemplaires":"copies","disponibles":"available","etat":"state","format_document":"format","resume":"summary","observations":"observations"}
                     target_key=aliases.get(fld,fld)
                     if fld=="type_document" and val not in ["Livre","Article scientifique","Rapport","Mémoire","Thèse","Document technique","Publication scientifique","Brochure","Revue","Autre"]: val="Livre"
                     if fld=="etat" and val not in ["Bon","Moyen","À restaurer","Endommagé"]: val="Bon"
                     if fld=="format_document" and val not in ["Papier","Numérique","Papier + numérique"]: val="Papier"
                     st.session_state[f"doc_new_{target_key}"]=val
-                st.session_state["doc_ai_prefill_notice"]=f"Fiche préremplie à partir de {doc_source.name}. Vérifiez les données." + (" Préremplissage local partiel : seules les informations explicitement repérées ont été reprises." if local_fallback else "")
+                notice_suffix=" Les informations absentes du fichier sont indiquées comme non précisées." if any(vals.get(name)=="Non précisé dans le document" for name in missing_defaults) else ""
+                st.session_state["doc_ai_prefill_notice"]=f"Fiche préremplie à partir de {doc_source.name}. Vérifiez les données." + (" Préremplissage local partiel : seules les informations explicitement repérées ont été reprises." if local_fallback else "") + notice_suffix
                 st.rerun()
             except Exception as exc:
                 st.session_state["doc_ai_prefill_notice"]=""
@@ -4737,6 +4798,8 @@ def _scientific_document_prefill(form_prefix, expected_type):
             if not isinstance(values, dict):
                 raise RuntimeError("L’IA n’a pas retourné les champs structurés attendus.")
             local_fallback = bool(values.pop("_local_fallback", False))
+            for field in fields:
+                values[field] = _metadata_value_to_text(values.get(field, ""))
             # Une seconde demande ciblée évite que les champs longs ou moins évidents
             # (résumé, projet, public cible) restent vides après une première réponse.
             required_detail_fields = [
@@ -4759,14 +4822,25 @@ def _scientific_document_prefill(form_prefix, expected_type):
                     if isinstance(completed, dict):
                         completed.pop("_local_fallback", None)
                         for name in required_detail_fields:
-                            if str(completed.get(name) or "").strip():
-                                values[name] = completed[name]
+                            completed_value = _metadata_value_to_text(completed.get(name, ""))
+                            if completed_value:
+                                values[name] = completed_value
                 except Exception:
                     pass
             local_metadata = _local_document_metadata(text, fields)
-            for name in ("resume", "auteurs", "domaine", "projet", "public_cible", "mots_cles", "reference"):
-                if not str(values.get(name) or "").strip():
-                    values[name] = local_metadata.get(name) or "Non précisé dans le document"
+            missing_defaults = {
+                "resume": "Résumé non identifié dans le document",
+                "auteurs": "Non précisé dans le document",
+                "domaine": "Non précisé dans le document",
+                "projet": "Non précisé dans le document",
+                "public_cible": "Non précisé dans le document",
+                "mots_cles": "Non précisé dans le document",
+                "reference": "Non précisé dans le document",
+                "observations": "Aucune observation particulière mentionnée dans le document",
+            }
+            for name, default_value in missing_defaults.items():
+                if not values.get(name):
+                    values[name] = _metadata_value_to_text(local_metadata.get(name)) or default_value
             for field in fields:
                 value = values.get(field, "")
                 if field == "annee":
@@ -4777,7 +4851,8 @@ def _scientific_document_prefill(form_prefix, expected_type):
                 else: value = str(value)
                 if field == "statut" and value not in {"Disponible", "En préparation", "Archivé"}: value = "Disponible"
                 st.session_state[f"{form_prefix}_{field}"] = value
-            st.session_state[f"{form_prefix}_prefill_notice"] = f"Champs extraits de {upload.name}. Vérifiez puis enregistrez." + (" Préremplissage local partiel : seules les informations explicitement repérées ont été reprises." if local_fallback else "")
+            notice_suffix = " Les informations absentes du fichier sont indiquées comme non précisées." if any(values.get(name) == "Non précisé dans le document" for name in ("auteurs", "domaine", "projet", "public_cible", "mots_cles", "reference")) else ""
+            st.session_state[f"{form_prefix}_prefill_notice"] = f"Champs extraits de {upload.name}. Vérifiez puis enregistrez." + (" Préremplissage local partiel : seules les informations explicitement repérées ont été reprises." if local_fallback else "") + notice_suffix
             st.rerun()
         except Exception as exc:
             st.session_state[f"{form_prefix}_prefill_notice"] = ""
