@@ -3161,29 +3161,85 @@ def _ask_gemini(question, context, history):
 
 
 def _extract_uploaded_ai_document(uploaded_file):
-    """Extrait le texte d'un PDF ou DOCX pour l'assistant, sans conserver le fichier."""
+    """Extrait le texte d'un PDF ou DOCX. Plusieurs moteurs PDF sont essayés."""
     if uploaded_file is None:
         return ""
-    name=(uploaded_file.name or "").lower()
-    raw=uploaded_file.getvalue()
+    name = (uploaded_file.name or "").lower()
+    raw = uploaded_file.getvalue()
     if name.endswith(".pdf"):
+        extraction_errors = []
+        engine_available = False
+        # pypdf est le moteur recommandé et est installé via requirements.txt.
         try:
             from pypdf import PdfReader
+            engine_available = True
+            reader = PdfReader(io.BytesIO(raw), strict=False)
+            if reader.is_encrypted:
+                try:
+                    reader.decrypt("")
+                except Exception:
+                    raise RuntimeError("Ce PDF est protégé par un mot de passe. Déverrouillez-le puis réessayez.")
+            text = "\n".join((page.extract_text() or "") for page in reader.pages)
+            if text.strip():
+                return text[:60000]
         except ImportError:
-            try:
-                from PyPDF2 import PdfReader
-            except ImportError as exc:
-                raise RuntimeError("Installez pypdf pour lire les fichiers PDF.") from exc
-        reader=PdfReader(io.BytesIO(raw))
-        return "\n".join((page.extract_text() or "") for page in reader.pages)[:60000]
+            extraction_errors.append("pypdf absent")
+        except RuntimeError:
+            raise
+        except Exception as exc:
+            extraction_errors.append(f"pypdf : {exc}")
+
+        # Solutions de repli si l'environnement possède déjà l'un de ces modules.
+        try:
+            import fitz
+            engine_available = True
+            with fitz.open(stream=raw, filetype="pdf") as pdf:
+                text = "\n".join(page.get_text("text") for page in pdf)
+            if text.strip():
+                return text[:60000]
+        except ImportError:
+            extraction_errors.append("PyMuPDF absent")
+        except Exception as exc:
+            extraction_errors.append(f"PyMuPDF : {exc}")
+        try:
+            import pdfplumber
+            engine_available = True
+            with pdfplumber.open(io.BytesIO(raw)) as pdf:
+                text = "\n".join((page.extract_text() or "") for page in pdf.pages)
+            if text.strip():
+                return text[:60000]
+        except ImportError:
+            extraction_errors.append("pdfplumber absent")
+        except Exception as exc:
+            extraction_errors.append(f"pdfplumber : {exc}")
+        try:
+            from PyPDF2 import PdfReader
+            engine_available = True
+            reader = PdfReader(io.BytesIO(raw), strict=False)
+            text = "\n".join((page.extract_text() or "") for page in reader.pages)
+            if text.strip():
+                return text[:60000]
+        except ImportError:
+            extraction_errors.append("PyPDF2 absent")
+        except Exception as exc:
+            extraction_errors.append(f"PyPDF2 : {exc}")
+
+        if not engine_available:
+            raise RuntimeError("Aucun moteur PDF n'est installé. Dans l'environnement de déploiement, exécutez : pip install -r requirements.txt puis redémarrez l'application.")
+        if extraction_errors:
+            raise RuntimeError("Le PDF n'a pas pu être lu. Vérifiez qu'il n'est pas endommagé ou protégé. Détails : " + " ; ".join(extraction_errors)[:500])
+        raise RuntimeError("Aucun texte n'a été trouvé dans ce PDF. Il s'agit probablement d'un document scanné : utilisez un PDF avec texte sélectionnable ou passez-le par un logiciel OCR.")
     if name.endswith(".docx"):
         import zipfile
         from xml.etree import ElementTree
-        with zipfile.ZipFile(io.BytesIO(raw)) as archive:
-            xml_data=archive.read("word/document.xml")
-        root=ElementTree.fromstring(xml_data)
-        ns={"w":"http://schemas.openxmlformats.org/wordprocessingml/2006/main"}
-        return "\n".join("".join(node.itertext()) for node in root.findall(".//w:p",ns))[:60000]
+        try:
+            with zipfile.ZipFile(io.BytesIO(raw)) as archive:
+                xml_data = archive.read("word/document.xml")
+            root = ElementTree.fromstring(xml_data)
+        except Exception as exc:
+            raise RuntimeError(f"Le document Word est illisible ou endommagé : {exc}") from exc
+        ns = {"w": "http://schemas.openxmlformats.org/wordprocessingml/2006/main"}
+        return "\n".join("".join(node.itertext()) for node in root.findall(".//w:p", ns))[:60000]
     raise RuntimeError("Format non pris en charge. Joignez un PDF ou un document Word .docx.")
 
 def render_ai_assistant():
