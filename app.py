@@ -4056,11 +4056,18 @@ def render_documentations():
         with st.form("documentation_ai_source_form"):
             doc_source=st.file_uploader("Joindre le document (PDF ou Word .docx)",type=["pdf","docx"],key="doc_ai_source_file",help="25 Mo maximum. Le texte extrait est mis en cache pour éviter les lectures répétées.")
             doc_instruction=st.text_input("Consigne à l’IA (facultatif)",value="Extrais les métadonnées bibliographiques sans rien inventer.",key="doc_ai_instruction")
-            doc_extract=st.form_submit_button("✨ Extraire et remplir la fiche documentaire",disabled=doc_source is None)
-        if doc_extract and doc_source is not None:
-            try:
-                doc_text=_extract_uploaded_ai_document(doc_source)
-                if not doc_text.strip(): raise RuntimeError("Aucun texte exploitable ; OCR requis pour un PDF scanné.")
+            # Ne jamais désactiver le bouton en fonction du fichier : dans un formulaire
+            # Streamlit, le changement du téléverseur ne provoque pas de rerun autonome.
+            # Un bouton désactivé ici peut donc rester désactivé même après sélection du fichier.
+            doc_extract=st.form_submit_button("✨ Extraire et remplir la fiche documentaire")
+        if doc_extract:
+            if doc_source is None:
+                st.warning("Veuillez d’abord joindre un fichier PDF ou Word (.docx), puis cliquer sur Extraire.")
+            else:
+              try:
+                with st.spinner("Lecture du document et extraction des métadonnées…"):
+                    doc_text=_extract_uploaded_ai_document(doc_source)
+                if not doc_text.strip(): raise RuntimeError("Aucun texte exploitable ; si le PDF est scanné, effectuez un OCR puis réessayez.")
                 doc_fields=["titre","auteurs","annee","type_document","domaine","thematique","inventaire","cote","isbn","editeur","localisation","mots_cles","exemplaires","disponibles","etat","format_document","resume","observations"]
                 doc_prompt=("À partir du texte fourni, retourne UNIQUEMENT un JSON valide avec exactement ces clés : "+", ".join(doc_fields)+". "
                     "Ne complète aucune donnée bibliographique absente par supposition. Année = null si absente. Nombre d’exemplaires et disponibles = 1 seulement comme valeur initiale de gestion si le document ne précise pas ces nombres. État = Bon et format = Papier uniquement si le document est manifestement un ouvrage papier, sinon chaîne vide. "
@@ -4088,7 +4095,7 @@ def render_documentations():
                     st.session_state[f"doc_new_{target_key}"]=val
                 st.session_state["doc_ai_prefill_notice"]=f"Fiche préremplie à partir de {doc_source.name}. Vérifiez les données."
                 st.rerun()
-            except Exception as exc: st.error(f"Extraction impossible : {exc}")
+              except Exception as exc: st.error(f"Extraction impossible : {exc}")
         if st.session_state.get("doc_ai_prefill_notice"): st.success(st.session_state["doc_ai_prefill_notice"])
     with st.form("documentation_complete_form"):
 
@@ -4550,10 +4557,16 @@ def _scientific_document_prefill(form_prefix, expected_type):
             value="Extrais les informations nécessaires et remplis les champs de la fiche.",
             key=f"{form_prefix}_source_instruction"
         )
-        extract_clicked = st.form_submit_button("✨ Extraire et remplir les champs", type="secondary", disabled=upload is None)
-    if extract_clicked and upload is not None:
-        try:
-            text = _extract_uploaded_ai_document(upload)
+        # Dans un formulaire Streamlit, ne pas conditionner l'activation du bouton
+        # à la valeur du téléverseur : celle-ci n'est synchronisée qu'à la soumission.
+        extract_clicked = st.form_submit_button("✨ Extraire et remplir les champs", type="secondary")
+    if extract_clicked:
+        if upload is None:
+            st.warning("Veuillez d’abord joindre un fichier PDF ou Word (.docx), puis cliquer sur Extraire.")
+        else:
+          try:
+            with st.spinner("Lecture du document et extraction des métadonnées…"):
+                text = _extract_uploaded_ai_document(upload)
             if not text.strip():
                 raise RuntimeError("Aucun texte exploitable. Si le PDF est scanné, utilisez une version OCRisée.")
             fields = ["titre", "auteurs", "annee", "domaine", "projet", "public_cible", "resume", "mots_cles", "reference", "lien", "statut", "observations"]
@@ -4581,7 +4594,7 @@ def _scientific_document_prefill(form_prefix, expected_type):
                 st.session_state[f"{form_prefix}_{field}"] = value
             st.session_state[f"{form_prefix}_prefill_notice"] = f"Champs extraits de {upload.name}. Vérifiez puis enregistrez."
             st.rerun()
-        except Exception as exc:
+          except Exception as exc:
             st.error(f"Extraction impossible : {exc}")
     notice = st.session_state.get(f"{form_prefix}_prefill_notice")
     if notice: st.success(notice)
