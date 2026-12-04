@@ -3408,6 +3408,20 @@ def _local_document_metadata(text, fields):
                     break
         if target and target in values and not values[target]:
             values[target] = match.group(2).strip()[:3000]
+    if "resume" in values and not values["resume"]:
+        for index, line in enumerate(lines):
+            heading = re.match(r"^(?:résumé|resume|abstract|summary)(?:\s*[:：-]\s*(.*))?$", line, re.I)
+            if not heading:
+                continue
+            summary_parts = [heading.group(1).strip()] if heading.group(1) else []
+            for following in lines[index + 1:index + 18]:
+                if re.match(r"^(?:mots[- ]clés|keywords|introduction|sommaire|table des matières|conclusion|références|references)\b", following, re.I):
+                    break
+                summary_parts.append(following)
+            local_summary = " ".join(part for part in summary_parts if part).strip()
+            if len(local_summary) >= 80:
+                values["resume"] = local_summary[:3000]
+            break
     title_key = "titre" if "titre" in values else "title" if "title" in values else None
     if title_key and not values[title_key]:
         for line in lines[:20]:
@@ -4723,6 +4737,36 @@ def _scientific_document_prefill(form_prefix, expected_type):
             if not isinstance(values, dict):
                 raise RuntimeError("L’IA n’a pas retourné les champs structurés attendus.")
             local_fallback = bool(values.pop("_local_fallback", False))
+            # Une seconde demande ciblée évite que les champs longs ou moins évidents
+            # (résumé, projet, public cible) restent vides après une première réponse.
+            required_detail_fields = [
+                name for name in ("resume", "projet", "public_cible")
+                if not str(values.get(name) or "").strip()
+            ]
+            if required_detail_fields and not local_fallback:
+                completion_prompt = (
+                    "Complète uniquement les métadonnées manquantes ci-dessous à partir du document. "
+                    "Retourne un JSON valide avec exactement ces clés : " + ", ".join(required_detail_fields) + ". "
+                    "Pour resume, rédige une synthèse fidèle de 3 à 5 phrases à partir du résumé, des objectifs, méthodes et résultats. "
+                    "Pour projet et public_cible, ne devine rien : si le document ne le précise pas, écris « Non précisé dans le document ». "
+                    "Ne renvoie aucune valeur vide.\n\nDOCUMENT SOURCE :\n" + text[:18000]
+                )
+                try:
+                    with st.spinner("Complétion des champs encore vides…"):
+                        completed = _extract_metadata_with_ai(
+                            completion_prompt, fallback_text=text, fallback_fields=required_detail_fields
+                        )
+                    if isinstance(completed, dict):
+                        completed.pop("_local_fallback", None)
+                        for name in required_detail_fields:
+                            if str(completed.get(name) or "").strip():
+                                values[name] = completed[name]
+                except Exception:
+                    pass
+            local_metadata = _local_document_metadata(text, fields)
+            for name in ("resume", "auteurs", "domaine", "projet", "public_cible", "mots_cles", "reference"):
+                if not str(values.get(name) or "").strip():
+                    values[name] = local_metadata.get(name) or "Non précisé dans le document"
             for field in fields:
                 value = values.get(field, "")
                 if field == "annee":
