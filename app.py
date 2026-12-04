@@ -503,6 +503,9 @@ def init_db():
             etat TEXT,
             format_document TEXT,
             resume TEXT,
+            projet TEXT,
+            public_cible TEXT,
+            reference_doi TEXT,
             fichier TEXT,
             lien TEXT,
             observations TEXT
@@ -530,6 +533,9 @@ def init_db():
         ALTER TABLE consultations ADD COLUMN IF NOT EXISTS visitor_contact TEXT;
         ALTER TABLE consultations ADD COLUMN IF NOT EXISTS visitor_email TEXT;
         ALTER TABLE consultations ADD COLUMN IF NOT EXISTS visitor_lien TEXT;
+        ALTER TABLE library_items ADD COLUMN IF NOT EXISTS projet TEXT;
+        ALTER TABLE library_items ADD COLUMN IF NOT EXISTS public_cible TEXT;
+        ALTER TABLE library_items ADD COLUMN IF NOT EXISTS reference_doi TEXT;
         CREATE TABLE IF NOT EXISTS loans (
             id BIGSERIAL PRIMARY KEY,
             person_id BIGINT REFERENCES people(id) ON DELETE SET NULL,
@@ -4153,7 +4159,7 @@ def render_documentations():
                 with st.spinner("Lecture du document et extraction des métadonnées…"):
                     doc_text=_extract_uploaded_ai_document(doc_source)
                 if not doc_text.strip(): raise RuntimeError("Aucun texte exploitable ; si le PDF est scanné, effectuez un OCR puis réessayez.")
-                doc_fields=["titre","auteurs","annee","type_document","domaine","thematique","inventaire","cote","isbn","editeur","localisation","mots_cles","exemplaires","disponibles","etat","format_document","resume","observations"]
+                doc_fields=["titre","auteurs","annee","type_document","domaine","thematique","inventaire","cote","isbn","editeur","localisation","projet","public_cible","mots_cles","resume","reference_doi","exemplaires","disponibles","etat","format_document","observations"]
                 doc_prompt=(
                     "Tu es documentaliste scientifique. Analyse le document fourni et retourne UNIQUEMENT un objet JSON valide, sans markdown ni texte autour. "
                     "Utilise exactement ces clés : "+", ".join(doc_fields)+". "
@@ -4165,10 +4171,13 @@ def render_documentations():
                     "domaine : discipline scientifique (par exemple Sciences Agronomiques seulement si le document l'indique ou si son contenu l'établit clairement). "
                     "thematique : sujet scientifique précis (par exemple Malherbologie seulement si le document le permet). "
                     "inventaire, cote, isbn, editeur et localisation : uniquement si ces informations sont imprimées/indiquées dans le document. "
+                    "projet : nom du projet explicitement mentionné dans le document ; sinon chaîne vide. "
+                    "public_cible : public explicitement visé ou destinataire clairement indiqué ; sinon chaîne vide. "
                     "mots_cles : mots-clés du document, sous forme d'une chaîne séparée par des virgules ; s'il n'y en a pas, chaîne vide. "
+                    "resume : résumé/abstract fidèle au document ; à défaut, description brève fondée sur le contenu fourni. "
+                    "reference_doi : DOI, URL de référence bibliographique ou identifiant de publication explicitement présent ; sinon chaîne vide. "
                     "exemplaires et disponibles : nombres de gestion, retourne 1 pour chacun si le document ne donne aucune indication. "
                     "etat : retourne Bon comme valeur initiale de catalogage. format_document : retourne Papier si le fichier décrit un ouvrage imprimé, Numérique si le document est manifestement une publication numérique, sinon chaîne vide. "
-                    "resume : utilise le résumé/abstract présent ; à défaut, donne une description très brève uniquement fondée sur le contenu réellement fourni, sans extrapolation. "
                     "observations : rédige une note documentaire courte et utile à partir des éléments effectivement visibles dans le document : nature précise du document, contexte institutionnel ou scientifique, zone/période d’étude, approche ou méthodologie, structure/annexes, particularité de catalogage ou limite de lecture. Ne répète pas simplement le résumé et n'invente aucune information. Si aucun élément distinctif n'est réellement repérable, laisse une chaîne vide. "
                     "N'invente jamais de nom, année, ISBN, éditeur, cote, inventaire, localisation, mot-clé ou référence. Pour toute information absente ou incertaine, retourne une chaîne vide (annee peut être null). "
                     f"Consigne complémentaire : {doc_instruction.strip() or 'Extrais les métadonnées bibliographiques sans rien inventer.'}\n\n"
@@ -4178,7 +4187,7 @@ def render_documentations():
                     vals=_extract_metadata_with_ai(doc_prompt)
                 if not isinstance(vals, dict):
                     raise RuntimeError("La réponse IA n'est pas structurée en champs bibliographiques. Réessayez.")
-                aliases={"titre":"title","auteurs":"authors","annee":"year","type_document":"type","domaine":"domain","thematique":"theme","inventaire":"inventory","editeur":"publisher","localisation":"location","mots_cles":"keywords","exemplaires":"copies","disponibles":"available","etat":"state","format_document":"format","resume":"summary","observations":"observations"}
+                aliases={"titre":"title","auteurs":"authors","annee":"year","type_document":"type","domaine":"domain","thematique":"theme","inventaire":"inventory","editeur":"publisher","localisation":"location","mots_cles":"keywords","exemplaires":"copies","disponibles":"available","etat":"state","format_document":"format","resume":"summary","projet":"project","public_cible":"public_target","reference_doi":"reference_doi","observations":"observations"}
                 allowed_types=["Livre","Article scientifique","Rapport","Mémoire","Thèse","Document technique","Publication scientifique","Brochure","Revue","Autre"]
                 for fld in doc_fields:
                     val=vals.get(fld,"")
@@ -4228,7 +4237,7 @@ def render_documentations():
         if mode.startswith("Choisir") and not item_options:
             st.info("Le catalogue est vide : choisissez « Créer une nouvelle fiche documentaire ».")
         # Les champs de création restent repliés et ne s'affichent que pour un nouveau document.
-        titre=auteurs=annee=type_doc=domaine=thematique=inventaire=cote=isbn=editeur=localisation=keywords=exemplaires=disponibles=etat=format_doc=resume=lien=observations_doc=None
+        titre=auteurs=annee=type_doc=domaine=thematique=inventaire=cote=isbn=editeur=localisation=keywords=exemplaires=disponibles=etat=format_doc=resume=projet=public_cible=reference_doi=lien=observations_doc=None
         if mode.startswith("Créer"):
             with st.expander("➕ Détails du nouveau document — remplir la fiche",expanded=True):
                 st.markdown("### Informations du document")
@@ -4246,6 +4255,10 @@ def render_documentations():
                 c1,c2=st.columns(2)
                 etat=c1.selectbox("État",["Bon","Moyen","À restaurer","Endommagé"],key="doc_new_state"); format_doc=c2.selectbox("Format",["Papier","Numérique","Papier + numérique"],key="doc_new_format")
                 resume=st.text_area("Résumé / description",key="doc_new_summary")
+                c1,c2=st.columns(2)
+                projet=c1.text_input("Projet",key="doc_new_project")
+                public_cible=c2.text_input("Public cible",key="doc_new_public_target")
+                reference_doi=st.text_input("Référence / DOI",key="doc_new_reference_doi",help="DOI ou référence bibliographique complémentaire à l’ISBN.")
                 lien=google_drive_link_input("Lien du document / Google Drive (référence à privilégier)",key="documentation_complete_link",help_text="Privilégiez le lien de partage Google Drive ou une URL pérenne. Le lien sera enregistré dans le catalogue et affiché comme référence principale.")
                 observations_doc=st.text_area("Observations sur le document",key="doc_new_observations",help="Note documentaire factuelle : contexte, méthodologie, zone/période, annexes ou particularités utiles, sans information inventée.")
         consultation_values=[]
@@ -4283,7 +4296,7 @@ def render_documentations():
         elif invalid_due: st.error("Chaque date de retour prévue doit être postérieure ou égale à la date du prêt.")
         else:
             if creating:
-                item_id=q("INSERT INTO library_items(inventaire,cote,isbn,titre,auteurs,editeur,annee,type_document,domaine,thematique,mots_cles,exemplaires,disponibles,localisation,etat,format_document,resume,fichier,lien,observations) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?) RETURNING id",(inventaire or None,cote,isbn,titre.strip(),auteurs,editeur,_optional_year(annee),type_doc,domaine,thematique,keywords,exemplaires,disponibles,localisation,etat,format_doc,resume,"",lien,observations_doc))
+                item_id=q("INSERT INTO library_items(inventaire,cote,isbn,titre,auteurs,editeur,annee,type_document,domaine,thematique,mots_cles,exemplaires,disponibles,localisation,etat,format_document,resume,projet,public_cible,reference_doi,fichier,lien,observations) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?) RETURNING id",(inventaire or None,cote,isbn,titre.strip(),auteurs,editeur,_optional_year(annee),type_doc,domaine,thematique,keywords,exemplaires,disponibles,localisation,etat,format_doc,resume,projet,public_cible,reference_doi,"",lien,observations_doc))
             else:
                 item_id=existing_id
             for row in consultation_values:
@@ -4310,11 +4323,11 @@ def render_documentations():
             st.success("Document et suivis enregistrés."); st.rerun()
 
     st.markdown("### Catalogue documentaire enregistré")
-    items=df("SELECT id,titre,auteurs,annee,type_document,exemplaires,disponibles,lien FROM library_items ORDER BY id DESC")
+    items=df("SELECT id,titre,auteurs,annee,type_document,domaine,thematique,projet,public_cible,resume,mots_cles,isbn,reference_doi,exemplaires,disponibles,lien,observations FROM library_items ORDER BY id DESC")
     if items.empty:
         st.info("Aucune fiche documentaire enregistrée.")
         return
-    catalogue_search=st.text_input("🔎 Rechercher dans le catalogue (titre, auteur, année, type)",key="documentation_catalogue_search")
+    catalogue_search=st.text_input("🔎 Rechercher dans le catalogue (titre, auteur, année, type, projet, mots-clés, référence)",key="documentation_catalogue_search")
     if catalogue_search.strip():
         mask=items.astype(str).apply(lambda col: col.str.contains(catalogue_search.strip(),case=False,na=False)).any(axis=1)
         items_view=items.loc[mask]
@@ -4356,6 +4369,10 @@ def render_documentations():
             edit_copies=c1.number_input("Nombre d’exemplaires",1,10000,value=int(item.get("exemplaires") or 1))
             edit_available=c2.number_input("Exemplaires disponibles",0,10000,value=int(item.get("disponibles") or 0))
             edit_summary=st.text_area("Résumé / description",value=item.get("resume") or "")
+            c1,c2=st.columns(2)
+            edit_project=c1.text_input("Projet",value=item.get("projet") or "")
+            edit_public_target=c2.text_input("Public cible",value=item.get("public_cible") or "")
+            edit_reference_doi=st.text_input("Référence / DOI",value=item.get("reference_doi") or "")
             edit_link=google_drive_link_input("Lien Google Drive / URL (référence à privilégier)",value=item.get("lien") or "",key=f"documentation_edit_link_{item_id}",help_text="Le lien partagé est la référence principale du document.")
             edit_notes=st.text_area("Observations",value=item.get("observations") or "",help="Note documentaire factuelle, sans information inventée.")
             edit_saved=st.form_submit_button("💾 Enregistrer les modifications",type="primary",use_container_width=True)
@@ -4365,7 +4382,7 @@ def render_documentations():
             elif edit_available>edit_copies:
                 st.error("Les exemplaires disponibles ne peuvent pas dépasser le nombre total.")
             else:
-                q("UPDATE library_items SET titre=?,auteurs=?,annee=?,type_document=?,domaine=?,thematique=?,mots_cles=?,editeur=?,localisation=?,isbn=?,exemplaires=?,disponibles=?,resume=?,lien=?,observations=? WHERE id=?",(edit_title.strip(),edit_authors,int(edit_year),edit_type,edit_domain,edit_theme,edit_keywords,edit_publisher,edit_location,edit_isbn,int(edit_copies),int(edit_available),edit_summary,edit_link,edit_notes,item_id))
+                q("UPDATE library_items SET titre=?,auteurs=?,annee=?,type_document=?,domaine=?,thematique=?,mots_cles=?,editeur=?,localisation=?,isbn=?,exemplaires=?,disponibles=?,resume=?,projet=?,public_cible=?,reference_doi=?,lien=?,observations=? WHERE id=?",(edit_title.strip(),edit_authors,int(edit_year),edit_type,edit_domain,edit_theme,edit_keywords,edit_publisher,edit_location,edit_isbn,int(edit_copies),int(edit_available),edit_summary,edit_project,edit_public_target,edit_reference_doi,edit_link,edit_notes,item_id))
                 st.success("Fiche documentaire mise à jour.")
                 st.rerun()
     st.dataframe(items,use_container_width=True,hide_index=True,column_config={"lien":st.column_config.LinkColumn("Lien",display_text="Ouvrir ↗")})
