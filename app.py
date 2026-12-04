@@ -4129,7 +4129,7 @@ def render_documentations():
     if mode.startswith("Créer"):
         st.markdown("**🤖 Préremplir la fiche à partir d’un PDF ou Word**")
         with st.form("documentation_ai_source_form"):
-            doc_source=st.file_uploader("Joindre le document (PDF ou Word .docx)",type=["pdf","docx"],key="doc_ai_source_file",help="25 Mo maximum. Le texte extrait est mis en cache pour éviter les lectures répétées.")
+            doc_source=st.file_uploader("Joindre le document (PDF ou Word .docx)",type=["pdf","docx"],key="doc_ai_source_file",help="200 Mo maximum. Le texte extrait est mis en cache pour éviter les lectures répétées.")
             doc_instruction=st.text_input("Consigne à l’IA (facultatif)",value="Extrais les métadonnées bibliographiques sans rien inventer.",key="doc_ai_instruction")
             # Ne jamais désactiver le bouton en fonction du fichier : dans un formulaire
             # Streamlit, le changement du téléverseur ne provoque pas de rerun autonome.
@@ -4144,29 +4144,56 @@ def render_documentations():
                     doc_text=_extract_uploaded_ai_document(doc_source)
                 if not doc_text.strip(): raise RuntimeError("Aucun texte exploitable ; si le PDF est scanné, effectuez un OCR puis réessayez.")
                 doc_fields=["titre","auteurs","annee","type_document","domaine","thematique","inventaire","cote","isbn","editeur","localisation","mots_cles","exemplaires","disponibles","etat","format_document","resume","observations"]
-                doc_prompt=("À partir du texte fourni, retourne UNIQUEMENT un JSON valide avec exactement ces clés : "+", ".join(doc_fields)+". "
-                    "Ne complète aucune donnée bibliographique absente par supposition. Année = null si absente. Nombre d’exemplaires et disponibles = 1 seulement comme valeur initiale de gestion si le document ne précise pas ces nombres. État = Bon et format = Papier uniquement si le document est manifestement un ouvrage papier, sinon chaîne vide. "
-                    "Type parmi Livre, Article scientifique, Rapport, Mémoire, Thèse, Document technique, Publication scientifique, Brochure, Revue, Autre. "
-                    f"Consigne : {doc_instruction}\n\nTEXTE SOURCE :\n{doc_text[:18000]}")
+                doc_prompt=(
+                    "Tu es documentaliste scientifique. Analyse le document fourni et retourne UNIQUEMENT un objet JSON valide, sans markdown ni texte autour. "
+                    "Utilise exactement ces clés : "+", ".join(doc_fields)+". "
+                    "Renseigne chaque champ uniquement avec une information présente dans le document ou clairement identifiable à partir de son contenu. "
+                    "titre : reproduis le titre complet et exact, sans le raccourcir. auteurs : reproduis les noms dans l'ordre indiqué. "
+                    "annee : année de publication, soutenance ou édition explicitement indiquée, sous forme de 4 chiffres ; null si elle est absente. "
+                    "type_document : choisis une seule valeur parmi Livre, Article scientifique, Rapport, Mémoire, Thèse, Document technique, Publication scientifique, Brochure, Revue, Autre. "
+                    "Choisis Thèse ou Mémoire si la page de titre, la couverture ou le texte indique explicitement une thèse ou un mémoire. "
+                    "domaine : discipline scientifique (par exemple Sciences Agronomiques seulement si le document l'indique ou si son contenu l'établit clairement). "
+                    "thematique : sujet scientifique précis (par exemple Malherbologie seulement si le document le permet). "
+                    "inventaire, cote, isbn, editeur et localisation : uniquement si ces informations sont imprimées/indiquées dans le document. "
+                    "mots_cles : mots-clés du document, sous forme d'une chaîne séparée par des virgules ; s'il n'y en a pas, chaîne vide. "
+                    "exemplaires et disponibles : nombres de gestion, retourne 1 pour chacun si le document ne donne aucune indication. "
+                    "etat : retourne Bon comme valeur initiale de catalogage. format_document : retourne Papier si le fichier décrit un ouvrage imprimé, Numérique si le document est manifestement une publication numérique, sinon chaîne vide. "
+                    "resume : utilise le résumé/abstract présent ; à défaut, donne une description très brève uniquement fondée sur le contenu réellement fourni, sans extrapolation. "
+                    "observations : chaîne vide sauf remarque documentaire explicitement utile. "
+                    "N'invente jamais de nom, année, ISBN, éditeur, cote, inventaire, localisation, mot-clé ou référence. Pour toute information absente ou incertaine, retourne une chaîne vide (annee peut être null). "
+                    f"Consigne complémentaire : {doc_instruction.strip() or 'Extrais les métadonnées bibliographiques sans rien inventer.'}\n\n"
+                    "TEXTE SOURCE DU DOCUMENT :\n"+doc_text[:24000]
+                )
                 with st.spinner("Extraction des métadonnées bibliographiques…"):
                     vals=_extract_metadata_with_ai(doc_prompt)
-                if not isinstance(vals, dict): raise RuntimeError("La réponse IA n'est pas structurée en champs bibliographiques.")
+                if not isinstance(vals, dict):
+                    raise RuntimeError("La réponse IA n'est pas structurée en champs bibliographiques. Réessayez.")
+                aliases={"titre":"title","auteurs":"authors","annee":"year","type_document":"type","domaine":"domain","thematique":"theme","inventaire":"inventory","editeur":"publisher","localisation":"location","mots_cles":"keywords","exemplaires":"copies","disponibles":"available","etat":"state","format_document":"format","resume":"summary","observations":"observations"}
+                allowed_types=["Livre","Article scientifique","Rapport","Mémoire","Thèse","Document technique","Publication scientifique","Brochure","Revue","Autre"]
                 for fld in doc_fields:
                     val=vals.get(fld,"")
                     if fld=="annee":
-                        try: val=str(int(val)) if val not in (None,"") else ""
-                        except (ValueError,TypeError): val=""
-                        if val and not (1900 <= int(val) <= 2100): val=""
+                        match=re.search(r"\b(?:19|20)\d{2}\b",str(val or ""))
+                        val=match.group(0) if match and 1900 <= int(match.group(0)) <= 2100 else ""
                     elif fld in ("exemplaires","disponibles"):
                         try: val=max(0,int(val)) if val not in (None,"") else 1
                         except (ValueError,TypeError): val=1
-                    elif val is None: val=""
-                    else: val=str(val)
-                    aliases={"titre":"title","auteurs":"authors","annee":"year","type_document":"type","domaine":"domain","thematique":"theme","inventaire":"inventory","editeur":"publisher","localisation":"location","mots_cles":"keywords","exemplaires":"copies","disponibles":"available","etat":"state","format_document":"format","resume":"summary","observations":"observations"}
-                    target_key=aliases.get(fld,fld)
-                    if fld=="type_document" and val not in ["Livre","Article scientifique","Rapport","Mémoire","Thèse","Document technique","Publication scientifique","Brochure","Revue","Autre"]: val="Livre"
+                    elif isinstance(val,list):
+                        val=", ".join(str(x).strip() for x in val if str(x).strip())
+                    elif isinstance(val,dict):
+                        val=""
+                    elif val is None:
+                        val=""
+                    else:
+                        val=str(val).strip()
+                    if fld=="type_document" and val not in allowed_types:
+                        # Ne force pas « Livre » lorsqu'aucun type n'est démontré.
+                        val="Livre" if not val else "Autre"
                     if fld=="etat" and val not in ["Bon","Moyen","À restaurer","Endommagé"]: val="Bon"
                     if fld=="format_document" and val not in ["Papier","Numérique","Papier + numérique"]: val="Papier"
+                    if fld=="exemplaires": val=max(1,int(val))
+                    if fld=="disponibles": val=min(int(val),int(st.session_state.get("doc_new_copies",1) or 1))
+                    target_key=aliases.get(fld,fld)
                     st.session_state[f"doc_new_{target_key}"]=val
                 st.session_state["doc_ai_prefill_notice"]=f"Fiche préremplie à partir de {doc_source.name}. Vérifiez les données."
                 st.rerun()
