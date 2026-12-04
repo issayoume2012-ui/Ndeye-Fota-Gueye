@@ -3135,7 +3135,10 @@ def _ask_gemini(question, context, history):
         "generationConfig": {
             "temperature": 0.15,
             "maxOutputTokens": 2048,
-            "thinkingConfig": {"thinkingLevel": "minimal"},
+            # Gemini 3.8 Flash ne prend pas en charge "minimal" ; il accepte low/medium/high.
+            "thinkingConfig": {
+                "thinkingLevel": "low" if model == "gemini-3.8-flash" else "minimal"
+            },
         },
     }).encode("utf-8")
     request = urllib.request.Request(
@@ -3308,7 +3311,10 @@ def _gemini_metadata_json_cached(prompt, api_key, model):
             "temperature": 0,
             "maxOutputTokens": 1800,
             "responseMimeType": "application/json",
-            "thinkingConfig": {"thinkingLevel": "minimal"},
+            # Gemini 3.8 Flash ne prend pas en charge "minimal" ; il accepte low/medium/high.
+            "thinkingConfig": {
+                "thinkingLevel": "low" if model == "gemini-3.8-flash" else "minimal"
+            },
         },
     }).encode("utf-8")
     request = urllib.request.Request(
@@ -3365,6 +3371,8 @@ def _extract_metadata_with_ai(prompt):
         try:
             return _gemini_metadata_json_cached(prompt, api_key, fallback_model)
         except RuntimeError as fallback_exc:
+            if "HTTP 503" not in str(fallback_exc):
+                raise
             raise RuntimeError(
                 f"Gemini est temporairement surchargé sur les modèles {model} et {fallback_model}. "
                 "Réessayez dans quelques instants. Détail : " + str(fallback_exc)
