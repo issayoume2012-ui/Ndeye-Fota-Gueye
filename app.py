@@ -171,12 +171,39 @@ GOOGLE_DRIVE_HOME = (
 )
 
 def drive_link_input(label="Lien / référence web", key=None, help_text=None):
-    """Champ de lien simple ; aucun sélecteur ni bouton Google Drive n'est proposé."""
+    """Champ de lien simple utilisé dans les rubriques qui ne proposent pas Drive."""
     return st.text_input(
         label.replace("Google Drive / ", "").replace("Google Drive", "").replace("fichier Drive", "fichier"),
         key=key,
         placeholder="Collez un lien web, DOI ou URL de fichier si nécessaire",
         help=help_text or "Lien facultatif vers une ressource accessible.",
+    ).strip()
+
+
+def google_drive_link_input(label="Lien web / document Drive", key=None, value=None, help_text=None):
+    """Ouvre le Drive institutionnel et permet de coller le lien partagé.
+
+    Ce contrôle est réservé aux rubriques Documentations, Valorisation et
+    Résultats scientifiques. Il n'effectue pas de transfert OAuth : le fichier
+    reste dans Drive et son URL partagée est enregistrée dans l'application.
+    """
+    st.markdown(
+        f'<div style="margin:6px 0 3px;padding:9px 12px;'
+        f'background:#eef7f1;border:1px solid #cfe5d5;border-radius:10px;">'
+        f'<b>📂 Joindre depuis Google Drive</b><br>'
+        f'<a href="{GOOGLE_DRIVE_HOME}" target="_blank" rel="noopener noreferrer">'
+        f'Ouvrir le Drive de {GOOGLE_DRIVE_ACCOUNT} ↗</a>'
+        f'<span style="color:#52616b;font-size:0.82rem;"> — Dans Drive : '
+        f'clic droit sur le fichier → Partager → Copier le lien.</span></div>',
+        unsafe_allow_html=True,
+    )
+    kwargs = {"key": key, "placeholder": "Collez le lien Google Drive copié (ou une URL / DOI)"}
+    if value is not None:
+        kwargs["value"] = value
+    return st.text_input(
+        label,
+        help=help_text or "Le lien est enregistré dans cette rubrique. Vérifiez les droits de partage du fichier.",
+        **kwargs,
     ).strip()
 
 
@@ -3980,7 +4007,7 @@ def render_documentations():
                 c1,c2=st.columns(2)
                 etat=c1.selectbox("État",["Bon","Moyen","À restaurer","Endommagé"],key="doc_new_state"); format_doc=c2.selectbox("Format",["Papier","Numérique","Papier + numérique"],key="doc_new_format")
                 resume=st.text_area("Résumé / description",key="doc_new_summary")
-                lien=drive_link_input("Lien du document",key="documentation_complete_link")
+                lien=google_drive_link_input("Lien du document / Google Drive",key="documentation_complete_link")
                 observations_doc=st.text_area("Observations sur le document",key="doc_new_notes")
         consultation_values=[]
         for i in range(int(consultation_count)):
@@ -4088,7 +4115,7 @@ def render_documentations():
             edit_copies=c1.number_input("Nombre d’exemplaires",1,10000,value=int(item.get("exemplaires") or 1))
             edit_available=c2.number_input("Exemplaires disponibles",0,10000,value=int(item.get("disponibles") or 0))
             edit_summary=st.text_area("Résumé / description",value=item.get("resume") or "")
-            edit_link=st.text_input("Lien / référence web",value=item.get("lien") or "")
+            edit_link=google_drive_link_input("Lien / référence web / document Drive",value=item.get("lien") or "",key=f"documentation_edit_link_{item_id}")
             edit_notes=st.text_area("Observations",value=item.get("observations") or "")
             edit_saved=st.form_submit_button("💾 Enregistrer les modifications",type="primary",use_container_width=True)
         if edit_saved:
@@ -4169,9 +4196,9 @@ def render_researchers():
         email=c1.text_input("E-mail",value=selected_profile.get("email") or "",key=f"researcher_profile_{selected_profile_id or 'new'}_email"); telephone=c2.text_input("Téléphone",value=selected_profile.get("telephone") or "",key=f"researcher_profile_{selected_profile_id or 'new'}_telephone"); orcid=c3.text_input("ORCID",value=selected_profile.get("ORCID") or "",key=f"researcher_profile_{selected_profile_id or 'new'}_orcid")
         bio=st.text_area("Biographie courte",value=selected_profile.get("biographie") or "",key=f"researcher_profile_{selected_profile_id or 'new'}_bio")
         profil=st.text_area("Profil scientifique complet",value=selected_profile.get("profil_complet") or "",key=f"researcher_profile_{selected_profile_id or 'new'}_complete")
-        photo=st.text_input("Photo / portrait (lien)",value=selected_profile.get("photo") or "",key=f"researcher_profile_{selected_profile_id or 'new'}_photo")
-        cv=st.text_input("CV / dossier professionnel (lien)",value=selected_profile.get("cv_fichier") or "",key=f"researcher_profile_{selected_profile_id or 'new'}_cv")
-        profile_link=st.text_input("Page institutionnelle / ORCID",value=selected_profile.get("lien_profil") or "",key=f"researcher_profile_{selected_profile_id or 'new'}_link")
+        photo=google_drive_link_input("Photo / portrait (lien Drive)",value=selected_profile.get("photo") or "",key=f"researcher_profile_{selected_profile_id or 'new'}_photo")
+        cv=google_drive_link_input("CV / dossier professionnel (lien Drive)",value=selected_profile.get("cv_fichier") or "",key=f"researcher_profile_{selected_profile_id or 'new'}_cv")
+        profile_link=google_drive_link_input("Page institutionnelle / ORCID / Drive",value=selected_profile.get("lien_profil") or "",key=f"researcher_profile_{selected_profile_id or 'new'}_link")
         profile_notes=st.text_area("Observations sur le profil",value=selected_profile.get("observations") or "",key=f"researcher_profile_{selected_profile_id or 'new'}_notes")
         actions=[]
         if action_count:
@@ -4193,7 +4220,7 @@ def render_researchers():
                     state=c1.selectbox("État",["Disponible","En préparation","À vérifier","Archivé"],key=f"valorization_state_{n}")
                     doc_format=c2.selectbox("Format",["Papier","Numérique","Papier + numérique","Autre"],key=f"valorization_format_{n}")
                     summary=st.text_area("Résumé / description",key=f"valorization_summary_{n}")
-                    link=st.text_input("Lien / référence de l’action",key=f"valorization_document_link_{n}")
+                    link=google_drive_link_input("Lien / référence de l’action (Drive)",key=f"valorization_document_link_{n}")
                     notes=st.text_area("Observations sur le document",key=f"valorization_notes_{n}")
                     actions.append({"title":title,"authors":authors,"year":year,"type":doc_type,"domain":domain,"theme":theme,"keywords":keywords,"state":state,"format":doc_format,"summary":summary,"link":link,"notes":notes})
         save=st.form_submit_button("💾 Enregistrer le profil et ses actions de valorisation",type="primary",use_container_width=True)
@@ -4255,9 +4282,9 @@ def render_researchers():
                 edit_orcid=c3.text_input("ORCID",value=profile_record.get("ORCID") or "")
                 edit_bio=st.text_area("Biographie courte",value=profile_record.get("biographie") or "")
                 edit_profil=st.text_area("Profil scientifique complet",value=profile_record.get("profil_complet") or "")
-                edit_photo=st.text_input("Photo / portrait (lien)",value=profile_record.get("photo") or "")
-                edit_cv=st.text_input("CV / dossier professionnel (lien)",value=profile_record.get("cv_fichier") or "")
-                edit_profile_link=st.text_input("Page institutionnelle / ORCID (lien)",value=profile_record.get("lien_profil") or "")
+                edit_photo=google_drive_link_input("Photo / portrait (lien Drive)",value=profile_record.get("photo") or "",key=f"researcher_edit_photo_{researcher_id}")
+                edit_cv=google_drive_link_input("CV / dossier professionnel (lien Drive)",value=profile_record.get("cv_fichier") or "",key=f"researcher_edit_cv_{researcher_id}")
+                edit_profile_link=google_drive_link_input("Page institutionnelle / ORCID / Drive",value=profile_record.get("lien_profil") or "",key=f"researcher_edit_profile_link_{researcher_id}")
                 edit_profile_notes=st.text_area("Observations sur le profil",value=profile_record.get("observations") or "")
                 save_profile=st.form_submit_button("💾 Enregistrer les modifications du chercheur",type="primary",use_container_width=True)
             if save_profile:
@@ -4296,7 +4323,7 @@ def render_researchers():
                         etat=st.selectbox("État",states,index=states.index(record.get("etat")) if record.get("etat") in states else 0)
                         format_document=st.selectbox("Format",formats,index=formats.index(record.get("format_document")) if record.get("format_document") in formats else 0)
                         resume=st.text_area("Résumé / description",value=record.get("resume") or "")
-                        lien=st.text_input("Lien du document / Google Drive",value=record.get("lien") or "")
+                        lien=google_drive_link_input("Lien du document / Google Drive",value=record.get("lien") or "",key=f"researcher_valorization_edit_link_{valorization_id}")
                         observations=st.text_area("Observations",value=record.get("observations") or "")
                         update_action=st.form_submit_button("💾 Enregistrer les modifications du document",type="primary",use_container_width=True)
                     if update_action:
@@ -4490,7 +4517,7 @@ def render_scientific_results():
             c1,c2,c3=st.columns(3)
             mots=c1.text_input("Mots-clés",key=f"{prefix}_mots_cles")
             reference=c2.text_input("Référence / DOI",key=f"{prefix}_reference")
-            lien=drive_link_input("Lien web / document Drive",key=f"{prefix}_lien")
+            lien=google_drive_link_input("Lien web / document Drive",key=f"{prefix}_lien")
             statut=st.selectbox("Statut",["Disponible","En préparation","Archivé"],key=f"{prefix}_statut")
             observations=st.text_area("Observations",key=f"{prefix}_observations")
             ok=st.form_submit_button("💾 Enregistrer",type="primary")
@@ -4543,7 +4570,7 @@ def render_scientific_results():
             reference=c1.text_input("Référence bibliographique / DOI",key="pubist_reference")
             pages=c2.number_input("Pages (si applicable)",0,step=1,key="pubist_pages")
             statut=c3.selectbox("Statut",["Disponible","À vérifier","En préparation","Archivé"],key="pubist_statut")
-            lien=drive_link_input("🔗 Lien web / DOI / document Drive",key="pubist_lien")
+            lien=google_drive_link_input("🔗 Lien web / DOI / document Drive",key="pubist_lien")
             observations=st.text_area("Observations",key="pubist_observations")
             ok=st.form_submit_button("💾 Enregistrer dans le registre scientifique & IST",type="primary")
         if ok:
@@ -4584,7 +4611,7 @@ def render_scientific_results():
             c1,c2,c3=st.columns(3)
             mots=c1.text_input("Mots-clés",key=f"{ptype}_mots_cles")
             reference=c2.text_input("Référence / DOI",key=f"{ptype}_reference")
-            lien=drive_link_input("Lien web / document Drive",key=f"{ptype}_lien")
+            lien=google_drive_link_input("Lien web / document Drive",key=f"{ptype}_lien")
             statut=st.selectbox("Statut",["Disponible","En préparation","Archivé"],key=f"{ptype}_statut")
             observations=st.text_area("Observations",key=f"{ptype}_observations")
             ok=st.form_submit_button(f"💾 Enregistrer — {ptype}",type="primary")
