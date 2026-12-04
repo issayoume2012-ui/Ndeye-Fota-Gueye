@@ -3189,71 +3189,59 @@ def _ask_gemini(question, context, history):
 
 @st.cache_data(ttl=3600, max_entries=24, show_spinner=False)
 def _extract_document_bytes_cached(raw, name):
-    """Extraction mise en cache par contenu : évite de relire un gros fichier à chaque rerun."""
+    """Extrait rapidement le texte utile ; limite la lecture des documents volumineux."""
     name = (name or "").lower()
+    max_chars = 24000
     if name.endswith(".pdf"):
-        extraction_errors = []
-        engine_available = False
-        # pypdf est le moteur recommandé et est installé via requirements.txt.
+        errors = []
+        # Un seul moteur suffit : pypdf est privilégié pour éviter les replis coûteux.
         try:
             from pypdf import PdfReader
-            engine_available = True
             reader = PdfReader(io.BytesIO(raw), strict=False)
             if reader.is_encrypted:
                 try:
                     reader.decrypt("")
                 except Exception:
                     raise RuntimeError("Ce PDF est protégé par un mot de passe. Déverrouillez-le puis réessayez.")
-            text = "\n".join((page.extract_text() or "") for page in reader.pages)
+            chunks, total = [], 0
+            for page in reader.pages[:35]:
+                part = page.extract_text() or ""
+                if part:
+                    chunks.append(part)
+                    total += len(part)
+                if total >= max_chars:
+                    break
+            text = "\n".join(chunks)
             if text.strip():
-                return text[:60000]
+                return text[:max_chars]
         except ImportError:
-            extraction_errors.append("pypdf absent")
+            errors.append("pypdf absent")
         except RuntimeError:
             raise
         except Exception as exc:
-            extraction_errors.append(f"pypdf : {exc}")
-
-        # Solutions de repli si l'environnement possède déjà l'un de ces modules.
+            errors.append(f"pypdf : {exc}")
+        # Repli uniquement si pypdf ne peut pas extraire le texte.
         try:
             import fitz
-            engine_available = True
+            chunks, total = [], 0
             with fitz.open(stream=raw, filetype="pdf") as pdf:
-                text = "\n".join(page.get_text("text") for page in pdf)
+                for page in pdf[:35]:
+                    part = page.get_text("text") or ""
+                    if part:
+                        chunks.append(part)
+                        total += len(part)
+                    if total >= max_chars:
+                        break
+            text = "\n".join(chunks)
             if text.strip():
-                return text[:60000]
+                return text[:max_chars]
         except ImportError:
-            extraction_errors.append("PyMuPDF absent")
+            errors.append("PyMuPDF absent")
         except Exception as exc:
-            extraction_errors.append(f"PyMuPDF : {exc}")
-        try:
-            import pdfplumber
-            engine_available = True
-            with pdfplumber.open(io.BytesIO(raw)) as pdf:
-                text = "\n".join((page.extract_text() or "") for page in pdf.pages)
-            if text.strip():
-                return text[:60000]
-        except ImportError:
-            extraction_errors.append("pdfplumber absent")
-        except Exception as exc:
-            extraction_errors.append(f"pdfplumber : {exc}")
-        try:
-            from PyPDF2 import PdfReader
-            engine_available = True
-            reader = PdfReader(io.BytesIO(raw), strict=False)
-            text = "\n".join((page.extract_text() or "") for page in reader.pages)
-            if text.strip():
-                return text[:60000]
-        except ImportError:
-            extraction_errors.append("PyPDF2 absent")
-        except Exception as exc:
-            extraction_errors.append(f"PyPDF2 : {exc}")
-
-        if not engine_available:
-            raise RuntimeError("Aucun moteur PDF n'est installé. Dans l'environnement de déploiement, exécutez : pip install -r requirements.txt puis redémarrez l'application.")
-        if extraction_errors:
-            raise RuntimeError("Le PDF n'a pas pu être lu. Vérifiez qu'il n'est pas endommagé ou protégé. Détails : " + " ; ".join(extraction_errors)[:500])
-        raise RuntimeError("Aucun texte n'a été trouvé dans ce PDF. Il s'agit probablement d'un document scanné : utilisez un PDF avec texte sélectionnable ou passez-le par un logiciel OCR.")
+            errors.append(f"PyMuPDF : {exc}")
+        if errors and all("absent" in e for e in errors):
+            raise RuntimeError("Aucun moteur PDF n'est installé. Ajoutez pypdf dans requirements.txt puis redémarrez l'application.")
+        raise RuntimeError("Aucun texte exploitable n'a été extrait du PDF. S'il s'agit d'un document scanné, effectuez un OCR puis réessayez. Détails : " + " ; ".join(errors)[:300])
     if name.endswith(".docx"):
         import zipfile
         from xml.etree import ElementTree
@@ -3264,8 +3252,28 @@ def _extract_document_bytes_cached(raw, name):
         except Exception as exc:
             raise RuntimeError(f"Le document Word est illisible ou endommagé : {exc}") from exc
         ns = {"w": "http://schemas.openxmlformats.org/wordprocessingml/2006/main"}
-        return "\n".join("".join(node.itertext()) for node in root.findall(".//w:p", ns))[:60000]
+        chunks, total = [], 0
+        for paragraph in root.findall(".//w:p", ns):
+            part = "".join(node.text or "" for node in paragraph.findall(".//w:t", ns))
+            if part:
+                chunks.append(part)
+                total += len(part)
+            if total >= max_chars:
+                break
+        return "\n".join(chunks)[:max_chars]
     raise RuntimeError("Format non pris en charge. Joignez un PDF ou un document Word .docx.")
+
+
+def _optional_year(value):
+    """Convertit une année saisie en entier ; une année inconnue reste NULL."""
+    value = str(value or "").strip()
+    if not value:
+        return None
+    if not value.isdigit() or len(value) != 4:
+        return None
+    year = int(value)
+    return year if 1900 <= year <= 2100 else None
+
 
 def _extract_uploaded_ai_document(uploaded_file):
     if uploaded_file is None:
@@ -3274,6 +3282,59 @@ def _extract_uploaded_ai_document(uploaded_file):
     if len(raw) > 25 * 1024 * 1024:
         raise RuntimeError("Le fichier dépasse 25 Mo. Réduisez sa taille avant de le joindre.")
     return _extract_document_bytes_cached(raw, uploaded_file.name or "document")
+
+
+@st.cache_data(ttl=3600, max_entries=48, show_spinner=False)
+def _gemini_metadata_json_cached(prompt, api_key, model):
+    """Appel Gemini léger, réponse JSON stricte et mise en cache par contenu."""
+    payload = json.dumps({
+        "contents": [{"parts": [{"text": prompt}]}],
+        "generationConfig": {
+            "temperature": 0,
+            "maxOutputTokens": 1800,
+            "responseMimeType": "application/json",
+            "thinkingConfig": {"thinkingLevel": "minimal"},
+        },
+    }).encode("utf-8")
+    request = urllib.request.Request(
+        f"https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent",
+        data=payload,
+        headers={"Content-Type": "application/json", "x-goog-api-key": api_key},
+        method="POST",
+    )
+    try:
+        with urllib.request.urlopen(request, timeout=40) as response:
+            data = json.loads(response.read().decode("utf-8"))
+    except urllib.error.HTTPError as exc:
+        detail = exc.read().decode("utf-8", errors="replace")[:700]
+        raise RuntimeError(f"Erreur Gemini HTTP {exc.code} : {detail}") from exc
+    except Exception as exc:
+        raise RuntimeError(f"Gemini n'a pas répondu correctement : {exc}") from exc
+    candidates = data.get("candidates") or []
+    if not candidates:
+        raise RuntimeError("Gemini n'a renvoyé aucun résultat. Vérifiez la clé API et le quota.")
+    answer = "".join(part.get("text", "") for part in candidates[0].get("content", {}).get("parts", [])).strip()
+    if not answer:
+        raise RuntimeError("Gemini a renvoyé une réponse vide.")
+    try:
+        return json.loads(answer)
+    except json.JSONDecodeError:
+        # Tolérance aux éventuelles balises Markdown malgré le mode JSON.
+        match = re.search(r"\{.*\}", answer, flags=re.DOTALL)
+        if not match:
+            raise RuntimeError("La réponse de Gemini n'est pas un JSON valide. Réessayez.")
+        try:
+            return json.loads(match.group(0))
+        except json.JSONDecodeError as exc:
+            raise RuntimeError("Le JSON retourné par Gemini est incomplet. Réessayez.") from exc
+
+
+def _extract_metadata_with_ai(prompt):
+    api_key = _assistant_gemini_key()
+    if not api_key:
+        raise RuntimeError("La clé Gemini n'est pas configurée. Ajoutez GEMINI_API_KEY dans les secrets Streamlit.")
+    model = (os.getenv("GEMINI_MODEL", "gemini-3.5-flash-lite") or "gemini-3.5-flash-lite").strip()
+    return _gemini_metadata_json_cached(prompt, api_key, model)
 
 def render_ai_assistant():
     if not CURRENT_USER:
@@ -4002,29 +4063,26 @@ def render_documentations():
                 if not doc_text.strip(): raise RuntimeError("Aucun texte exploitable ; OCR requis pour un PDF scanné.")
                 doc_fields=["titre","auteurs","annee","type_document","domaine","thematique","inventaire","cote","isbn","editeur","localisation","mots_cles","exemplaires","disponibles","etat","format_document","resume","observations"]
                 doc_prompt=("À partir du texte fourni, retourne UNIQUEMENT un JSON valide avec exactement ces clés : "+", ".join(doc_fields)+". "
-                    "Ne complète aucune donnée absente par supposition. Année = null si absente; nombre d’exemplaires et disponibles = 1 par défaut uniquement si non précisés; état = Bon et format = Papier uniquement si le document est manifestement un ouvrage papier, sinon chaîne vide. "
+                    "Ne complète aucune donnée bibliographique absente par supposition. Année = null si absente. Nombre d’exemplaires et disponibles = 1 seulement comme valeur initiale de gestion si le document ne précise pas ces nombres. État = Bon et format = Papier uniquement si le document est manifestement un ouvrage papier, sinon chaîne vide. "
                     "Type parmi Livre, Article scientifique, Rapport, Mémoire, Thèse, Document technique, Publication scientifique, Brochure, Revue, Autre. "
-                    f"Consigne : {doc_instruction}\n\nTEXTE SOURCE :\n{doc_text[:30000]}")
-                with st.spinner("Lecture et classement du document…"):
-                    raw_doc=_ask_gemini(doc_prompt,{"source":"document_joint","document":doc_source.name},[])
-                cleaned_doc=re.sub(r"^```(?:json)?\s*|\s*```$","",raw_doc.strip(),flags=re.IGNORECASE)
-                match_doc=re.search(r"\{.*\}",cleaned_doc,flags=re.DOTALL)
-                if not match_doc: raise RuntimeError("Réponse IA non structurée.")
-                vals=json.loads(match_doc.group(0))
+                    f"Consigne : {doc_instruction}\n\nTEXTE SOURCE :\n{doc_text[:18000]}")
+                with st.spinner("Extraction des métadonnées bibliographiques…"):
+                    vals=_extract_metadata_with_ai(doc_prompt)
+                if not isinstance(vals, dict): raise RuntimeError("La réponse IA n'est pas structurée en champs bibliographiques.")
                 for fld in doc_fields:
                     val=vals.get(fld,"")
                     if fld=="annee":
-                        try: val=int(val) if val not in (None,"") else date.today().year
-                        except (ValueError,TypeError): val=date.today().year
-                        val=max(1900,min(2100,val))
+                        try: val=str(int(val)) if val not in (None,"") else ""
+                        except (ValueError,TypeError): val=""
+                        if val and not (1900 <= int(val) <= 2100): val=""
                     elif fld in ("exemplaires","disponibles"):
                         try: val=max(0,int(val)) if val not in (None,"") else 1
                         except (ValueError,TypeError): val=1
                     elif val is None: val=""
                     else: val=str(val)
-                    aliases={"annee":"year","type_document":"type","thematique":"theme","exemplaires":"copies","disponibles":"available","etat":"state","format_document":"format","resume":"summary","observations":"observations"}
+                    aliases={"titre":"title","auteurs":"authors","annee":"year","type_document":"type","domaine":"domain","thematique":"theme","inventaire":"inventory","editeur":"publisher","localisation":"location","mots_cles":"keywords","exemplaires":"copies","disponibles":"available","etat":"state","format_document":"format","resume":"summary","observations":"observations"}
                     target_key=aliases.get(fld,fld)
-                    if fld=="type_document" and val not in ["Livre","Article scientifique","Rapport","Mémoire","Thèse","Document technique","Publication scientifique","Brochure","Revue","Autre"]: val="Autre"
+                    if fld=="type_document" and val not in ["Livre","Article scientifique","Rapport","Mémoire","Thèse","Document technique","Publication scientifique","Brochure","Revue","Autre"]: val="Livre"
                     if fld=="etat" and val not in ["Bon","Moyen","À restaurer","Endommagé"]: val="Bon"
                     if fld=="format_document" and val not in ["Papier","Numérique","Papier + numérique"]: val="Papier"
                     st.session_state[f"doc_new_{target_key}"]=val
@@ -4043,7 +4101,7 @@ def render_documentations():
             with st.expander("➕ Détails du nouveau document — remplir la fiche",expanded=True):
                 st.markdown("### Informations du document")
                 c1,c2,c3=st.columns(3)
-                titre=c1.text_input("Titre du document *",key="doc_new_title"); auteurs=c2.text_input("Auteur(s)",key="doc_new_authors"); annee=c3.number_input("Année",1900,2100,value=date.today().year,key="doc_new_year")
+                titre=c1.text_input("Titre du document *",key="doc_new_title"); auteurs=c2.text_input("Auteur(s)",key="doc_new_authors"); annee=c3.text_input("Année (laisser vide si inconnue)",key="doc_new_year",placeholder="Ex. 2024")
                 c1,c2,c3=st.columns(3)
                 type_doc=c1.selectbox("Type",["Livre","Article scientifique","Rapport","Mémoire","Thèse","Document technique","Publication scientifique","Brochure","Revue","Autre"],key="doc_new_type")
                 domaine=c2.text_input("Domaine",key="doc_new_domain"); thematique=c3.text_input("Thématique",key="doc_new_theme")
@@ -4095,7 +4153,7 @@ def render_documentations():
         else:
             if creating:
                 stored_doc_file=save_uploaded(doc_file,"documentations") if doc_file is not None else ""
-                item_id=q("INSERT INTO library_items(inventaire,cote,isbn,titre,auteurs,editeur,annee,type_document,domaine,thematique,mots_cles,exemplaires,disponibles,localisation,etat,format_document,resume,fichier,lien,observations) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?) RETURNING id",(inventaire or None,cote,isbn,titre.strip(),auteurs,editeur,annee,type_doc,domaine,thematique,keywords,exemplaires,disponibles,localisation,etat,format_doc,resume,stored_doc_file,lien,observations_doc))
+                item_id=q("INSERT INTO library_items(inventaire,cote,isbn,titre,auteurs,editeur,annee,type_document,domaine,thematique,mots_cles,exemplaires,disponibles,localisation,etat,format_document,resume,fichier,lien,observations) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?) RETURNING id",(inventaire or None,cote,isbn,titre.strip(),auteurs,editeur,_optional_year(annee),type_doc,domaine,thematique,keywords,exemplaires,disponibles,localisation,etat,format_doc,resume,stored_doc_file,lien,observations_doc))
             else:
                 item_id=existing_id
             for row in consultation_values:
@@ -4505,24 +4563,21 @@ def _scientific_document_prefill(form_prefix, expected_type):
                 "Règles : retranscris fidèlement le document; année de publication/soutenance/création et non l'année actuelle; "
                 "résumé fidèle; mots-clés séparés par des virgules; référence/DOI seulement si explicitement indiqué; lien vide si aucun lien fourni. "
                 "Ne déduis aucun nom, date, projet, DOI ou fait. Information absente = chaîne vide; année absente = null. "
-                f"Consigne complémentaire : {instruction}\n\nDOCUMENT SOURCE :\n{text[:35000]}"
+                f"Consigne complémentaire : {instruction}\n\nDOCUMENT SOURCE :\n{text[:18000]}"
             )
-            with st.spinner("Extraction des informations du document…"):
-                raw = _ask_gemini(task, {"source": "document_joint", "document": upload.name}, [])
-            cleaned = re.sub(r"^```(?:json)?\s*|\s*```$", "", raw.strip(), flags=re.IGNORECASE)
-            match = re.search(r"\{.*\}", cleaned, flags=re.DOTALL)
-            if not match:
+            with st.spinner("Extraction des informations bibliographiques…"):
+                values = _extract_metadata_with_ai(task)
+            if not isinstance(values, dict):
                 raise RuntimeError("L’IA n’a pas retourné les champs structurés attendus.")
-            values = json.loads(match.group(0))
             for field in fields:
                 value = values.get(field, "")
                 if field == "annee":
-                    try: value = int(value) if value not in (None, "", "Non renseigné") else date.today().year
-                    except (TypeError, ValueError): value = date.today().year
-                    value = max(1900, min(2100, value))
+                    try: value = str(int(value)) if value not in (None, "", "Non renseigné") else ""
+                    except (TypeError, ValueError): value = ""
+                    if value and not (1900 <= int(value) <= 2100): value = ""
                 elif value is None: value = ""
                 else: value = str(value)
-                if field == "statut" and value not in {"Disponible", "En préparation", "Archivé", "À vérifier"}: value = "À vérifier"
+                if field == "statut" and value not in {"Disponible", "En préparation", "Archivé"}: value = "Disponible"
                 st.session_state[f"{form_prefix}_{field}"] = value
             st.session_state[f"{form_prefix}_prefill_notice"] = f"Champs extraits de {upload.name}. Vérifiez puis enregistrez."
             st.rerun()
@@ -4560,7 +4615,7 @@ def render_scientific_results():
             c1,c2,c3=st.columns(3)
             titre=c1.text_input("Titre *", key=f"{prefix}_titre")
             auteurs=c2.text_input("Auteur(s)", key=f"{prefix}_auteurs")
-            annee=c3.number_input("Année",1900,2100,value=date.today().year,key=f"{prefix}_annee")
+            annee=c3.text_input("Année (laisser vide si inconnue)",key=f"{prefix}_annee",placeholder="Ex. 2024")
             c1,c2,c3=st.columns(3)
             domaine=c1.text_input("Domaine",key=f"{prefix}_domaine")
             projet=c2.text_input("Projet",key=f"{prefix}_projet")
@@ -4579,7 +4634,7 @@ def render_scientific_results():
             else:
                 q("""INSERT INTO scientific_results(type_resultat,titre,auteurs,annee,domaine,projet,resume,mots_cles,public_cible,reference,fichier,lien,statut,observations)
                      VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
-                  (label,titre,auteurs,annee,domaine,projet,resume,mots,public_cible,reference,None,lien,statut,observations))
+                  (label,titre,auteurs,_optional_year(annee),domaine,projet,resume,mots,public_cible,reference,None,lien,statut,observations))
                 st.success(f"{label} enregistré."); st.rerun()
         data=df("SELECT id,type_resultat,titre,auteurs,annee,domaine,projet,reference,statut,lien FROM scientific_results WHERE type_resultat=? ORDER BY annee DESC,id DESC",(label,))
         st.dataframe(data,use_container_width=True,hide_index=True)
@@ -4608,7 +4663,7 @@ def render_scientific_results():
             c1,c2,c3=st.columns(3)
             titre=c1.text_input("Titre *",key="pubist_titre")
             auteurs=c2.text_input("Auteur(s)",key="pubist_auteurs")
-            annee=c3.number_input("Année",1900,2100,value=date.today().year,key="pubist_annee")
+            annee=c3.text_input("Année (laisser vide si inconnue)",key="pubist_annee",placeholder="Ex. 2024")
             c1,c2,c3=st.columns(3)
             type_ressource=c1.selectbox("Type de document",["Article scientifique","Ouvrage","Chapitre d’ouvrage","Communication scientifique","Actes de conférence","Rapport","Mémoire","Thèse","Document technique","Guide","Brochure","Plaquette","Revue / bulletin","Autre"],key="pubist_type")
             domaine=c2.text_input("Domaine / thématique",key="pubist_domaine")
@@ -4631,7 +4686,7 @@ def render_scientific_results():
             else:
                 try:
                     q("""INSERT INTO scientific_publications(type_publication,titre,auteurs,annee,domaine,projet,resume,mots_cles,public_cible,reference,fichier,lien,statut,observations)
-                         VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",(type_ressource,titre,auteurs,annee,domaine,projet,resume,mots,public_cible,reference,None,lien,statut,observations))
+                         VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",(type_ressource,titre,auteurs,_optional_year(annee),domaine,projet,resume,mots,public_cible,reference,None,lien,statut,observations))
                     st.success("Publication scientifique enregistrée.")
                     st.rerun()
                 except Exception as exc:
@@ -4654,7 +4709,7 @@ def render_scientific_results():
             c1,c2,c3=st.columns(3)
             titre=c1.text_input("Titre *",key=f"{ptype}_titre")
             auteurs=c2.text_input("Auteur(s)",key=f"{ptype}_auteurs")
-            annee=c3.number_input("Année",1900,2100,value=date.today().year,key=f"{ptype}_annee")
+            annee=c3.text_input("Année (laisser vide si inconnue)",key=f"{ptype}_annee",placeholder="Ex. 2024")
             c1,c2,c3=st.columns(3)
             domaine=c1.text_input("Domaine",key=f"{ptype}_domaine")
             projet=c2.text_input("Projet",key=f"{ptype}_projet")
@@ -4673,7 +4728,7 @@ def render_scientific_results():
             else:
                 q("""INSERT INTO scientific_publications(type_publication,titre,auteurs,annee,domaine,projet,resume,mots_cles,public_cible,reference,fichier,lien,statut,observations)
                      VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
-                  (ptype,titre,auteurs,annee,domaine,projet,resume,mots,public_cible,reference,None,lien,statut,observations))
+                  (ptype,titre,auteurs,_optional_year(annee),domaine,projet,resume,mots,public_cible,reference,None,lien,statut,observations))
                 st.success(f"{ptype} enregistrée."); st.rerun()
         data=df("SELECT id,type_publication,titre,auteurs,annee,domaine,projet,reference,statut,lien FROM scientific_publications WHERE type_publication=? ORDER BY annee DESC,id DESC",(ptype,))
         st.dataframe(data,use_container_width=True,hide_index=True)
