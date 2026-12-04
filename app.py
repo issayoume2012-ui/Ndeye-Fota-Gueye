@@ -3187,7 +3187,7 @@ def _ask_gemini(question, context, history):
 
 
 
-@st.cache_data(ttl=3600, max_entries=8, show_spinner=False)
+@st.cache_data(ttl=3600, max_entries=24, show_spinner=False)
 def _extract_document_bytes_cached(raw, name):
     """Extrait rapidement le texte utile ; limite la lecture des documents volumineux."""
     name = (name or "").lower()
@@ -3279,130 +3279,55 @@ def _extract_uploaded_ai_document(uploaded_file):
     if uploaded_file is None:
         return ""
     raw = uploaded_file.getvalue()
-    if len(raw) > 200 * 1024 * 1024:
-        raise RuntimeError("Le fichier dépasse la limite de 200 Mo. Réduisez sa taille avant de le joindre.")
+    if len(raw) > 25 * 1024 * 1024:
+        raise RuntimeError("Le fichier dépasse 25 Mo. Réduisez sa taille avant de le joindre.")
     return _extract_document_bytes_cached(raw, uploaded_file.name or "document")
 
 
 @st.cache_data(ttl=3600, max_entries=48, show_spinner=False)
 def _gemini_metadata_json_cached(prompt, api_key, model):
-    """Extraction bibliographique JSON avec reprise automatique sur erreurs Gemini temporaires."""
+    """Appel Gemini léger, réponse JSON stricte et mise en cache par contenu."""
     payload = json.dumps({
         "contents": [{"parts": [{"text": prompt}]}],
         "generationConfig": {
             "temperature": 0,
-            "maxOutputTokens": 2400,
+            "maxOutputTokens": 1800,
             "responseMimeType": "application/json",
+            "thinkingConfig": {"thinkingLevel": "minimal"},
         },
     }).encode("utf-8")
-
-    # Les modèles de secours sont configurables dans les secrets Streamlit.
-    # Le modèle actuellement recommandé par Google est aussi ajouté automatiquement
-    # afin qu'une ancienne configuration (par ex. gemini-2.5-flash) ne bloque pas l'extraction.
-    fallback_value = os.getenv("GEMINI_FALLBACK_MODELS", "")
+    request = urllib.request.Request(
+        f"https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent",
+        data=payload,
+        headers={"Content-Type": "application/json", "x-goog-api-key": api_key},
+        method="POST",
+    )
     try:
-        if not fallback_value and hasattr(st, "secrets"):
-            fallback_value = st.secrets.get("GEMINI_FALLBACK_MODELS", "")
-    except Exception:
-        fallback_value = ""
-    configured_fallbacks = [m.strip() for m in str(fallback_value).split(",") if m.strip()]
-    # Toujours inclure le modèle recommandé en secours, même si les secrets contiennent
-    # encore un ancien modèle devenu indisponible pour les nouveaux utilisateurs.
-    built_in_fallbacks = ["gemini-3.5-flash-lite"]
-    models = []
-    for candidate in [model] + configured_fallbacks + built_in_fallbacks:
-        candidate = candidate.strip()
-        if candidate.startswith("models/"):
-            candidate = candidate[len("models/"):].strip()
-        if candidate and candidate not in models:
-            models.append(candidate)
-    retryable_statuses = {429, 500, 502, 503, 504}
-    last_error = None
+        with urllib.request.urlopen(request, timeout=40) as response:
+            data = json.loads(response.read().decode("utf-8"))
+    except urllib.error.HTTPError as exc:
+        detail = exc.read().decode("utf-8", errors="replace")[:700]
+        raise RuntimeError(f"Erreur Gemini HTTP {exc.code} : {detail}") from exc
+    except Exception as exc:
+        raise RuntimeError(f"Gemini n'a pas répondu correctement : {exc}") from exc
+    candidates = data.get("candidates") or []
+    if not candidates:
+        raise RuntimeError("Gemini n'a renvoyé aucun résultat. Vérifiez la clé API et le quota.")
+    answer = "".join(part.get("text", "") for part in candidates[0].get("content", {}).get("parts", [])).strip()
+    if not answer:
+        raise RuntimeError("Gemini a renvoyé une réponse vide.")
+    try:
+        return json.loads(answer)
+    except json.JSONDecodeError:
+        # Tolérance aux éventuelles balises Markdown malgré le mode JSON.
+        match = re.search(r"\{.*\}", answer, flags=re.DOTALL)
+        if not match:
+            raise RuntimeError("La réponse de Gemini n'est pas un JSON valide. Réessayez.")
+        try:
+            return json.loads(match.group(0))
+        except json.JSONDecodeError as exc:
+            raise RuntimeError("Le JSON retourné par Gemini est incomplet. Réessayez.") from exc
 
-    for model_name in models:
-        request = urllib.request.Request(
-            f"https://generativelanguage.googleapis.com/v1beta/models/{model_name}:generateContent",
-            data=payload,
-            headers={"Content-Type": "application/json", "x-goog-api-key": api_key},
-            method="POST",
-        )
-        # Quatre essais au maximum par modèle : 1, 2 puis 4 secondes entre les essais.
-        for attempt in range(4):
-            try:
-                with urllib.request.urlopen(request, timeout=45) as response:
-                    data = json.loads(response.read().decode("utf-8"))
-                candidates = data.get("candidates") or []
-                if not candidates:
-                    raise RuntimeError("Gemini n'a renvoyé aucun résultat. Vérifiez la clé API et le quota.")
-                answer = "".join(
-                    part.get("text", "")
-                    for part in candidates[0].get("content", {}).get("parts", [])
-                    if isinstance(part, dict)
-                ).strip()
-                if not answer:
-                    raise RuntimeError("Gemini a renvoyé une réponse vide.")
-                try:
-                    return json.loads(answer)
-                except json.JSONDecodeError:
-                    match = re.search(r"\{.*\}", answer, flags=re.DOTALL)
-                    if not match:
-                        raise RuntimeError("La réponse de Gemini n'est pas un JSON valide. Réessayez.")
-                    try:
-                        return json.loads(match.group(0))
-                    except json.JSONDecodeError as exc:
-                        raise RuntimeError("Le JSON retourné par Gemini est incomplet. Réessayez.") from exc
-
-            except urllib.error.HTTPError as exc:
-                try:
-                    raw_detail = exc.read().decode("utf-8", errors="replace")
-                    error_data = json.loads(raw_detail)
-                    google_message = error_data.get("error", {}).get("message", "")
-                    google_status = error_data.get("error", {}).get("status", "")
-                except Exception:
-                    raw_detail = ""
-                    google_message, google_status = "", ""
-                last_error = (exc.code, google_status, google_message or raw_detail[:500], model_name)
-                if exc.code not in retryable_statuses:
-                    break
-                if attempt < 3:
-                    retry_after = exc.headers.get("Retry-After") if exc.headers else None
-                    try:
-                        delay = min(8.0, max(1.0, float(retry_after))) if retry_after else float(2 ** attempt)
-                    except (TypeError, ValueError):
-                        delay = float(2 ** attempt)
-                    time.sleep(delay)
-                    continue
-                break
-            except (urllib.error.URLError, TimeoutError, socket.timeout) as exc:
-                last_error = (None, "NETWORK_ERROR", str(exc), model_name)
-                if attempt < 3:
-                    time.sleep(float(2 ** attempt))
-                    continue
-                break
-
-    if last_error:
-        code, status, message, failed_model = last_error
-        if code == 503:
-            raise RuntimeError(
-                "Le service Gemini est momentanément saturé (HTTP 503). "
-                "Le système a effectué plusieurs tentatives automatiques sans succès. "
-                "Attendez 30 à 60 secondes puis cliquez de nouveau sur « Extraire et remplir ». "
-                "Vous pouvez aussi configurer GEMINI_FALLBACK_MODELS dans les secrets Streamlit. "
-                f"Détail : {message}"
-            )
-        if code == 429:
-            raise RuntimeError(
-                "La limite de requêtes ou le quota Gemini est atteint (HTTP 429). "
-                "Réessayez plus tard ou configurez un modèle de secours dans GEMINI_FALLBACK_MODELS. "
-                f"Détail : {message}"
-            )
-        if code is not None:
-            raise RuntimeError(f"Erreur Gemini HTTP {code} ({status or 'sans statut'}) avec {failed_model} : {message}")
-        raise RuntimeError(
-            "Connexion à Gemini impossible après plusieurs tentatives. Vérifiez la connexion Internet de l'hébergement. "
-            f"Détail : {message}"
-        )
-    raise RuntimeError("Aucun modèle Gemini n'a pu traiter le document. Vérifiez la configuration de l'API.")
 
 def _extract_metadata_with_ai(prompt):
     api_key = _assistant_gemini_key()
@@ -4129,98 +4054,41 @@ def render_documentations():
     if mode.startswith("Créer"):
         st.markdown("**🤖 Préremplir la fiche à partir d’un PDF ou Word**")
         with st.form("documentation_ai_source_form"):
-            doc_source_link=google_drive_link_input(
-                "Lien Google Drive / URL du document (à privilégier)",
-                key="doc_ai_source_drive_link",
-                help_text="Collez de préférence le lien de partage Drive. Il sera repris dans la fiche documentaire. Le lien est enregistré comme référence ; l’accès au fichier Drive n’est pas téléchargé automatiquement."
-            )
-            doc_source=st.file_uploader("Fichier source pour l’analyse IA (facultatif si vous ne souhaitez que cataloguer le lien)",type=["pdf","docx"],key="doc_ai_source_file",help="PDF ou Word .docx, 200 Mo maximum. Le fichier local sert à l’extraction IA ; le lien Drive reste la référence privilégiée dans le catalogue.")
-            doc_instruction=st.text_input("Consigne à l’IA (facultatif)",value="Extrais les métadonnées bibliographiques sans rien inventer et rédige une observation documentaire factuelle.",key="doc_ai_instruction")
-            # Ne jamais désactiver le bouton en fonction du fichier : dans un formulaire
-            # Streamlit, le changement du téléverseur ne provoque pas de rerun autonome.
-            # Un bouton désactivé ici peut donc rester désactivé même après sélection du fichier.
-            doc_extract=st.form_submit_button("✨ Extraire et remplir la fiche documentaire")
-        if doc_extract:
-            if doc_source_link:
-                st.session_state["documentation_complete_link"] = doc_source_link
-            if doc_source is None:
-                if doc_source_link:
-                    st.info("Le lien Drive a été repris dans la fiche. Pour extraire automatiquement les métadonnées, joignez également une copie PDF ou Word : l’application ne télécharge pas directement les fichiers privés de Drive.")
-                else:
-                    st.warning("Joignez un PDF ou Word pour lancer l’extraction IA, ou collez un lien Drive pour le conserver comme référence dans la fiche.")
-            else:
-              try:
-                with st.spinner("Lecture du document et extraction des métadonnées…"):
-                    doc_text=_extract_uploaded_ai_document(doc_source)
-                if not doc_text.strip(): raise RuntimeError("Aucun texte exploitable ; si le PDF est scanné, effectuez un OCR puis réessayez.")
+            doc_source=st.file_uploader("Joindre le document (PDF ou Word .docx)",type=["pdf","docx"],key="doc_ai_source_file",help="25 Mo maximum. Le texte extrait est mis en cache pour éviter les lectures répétées.")
+            doc_instruction=st.text_input("Consigne à l’IA (facultatif)",value="Extrais les métadonnées bibliographiques sans rien inventer.",key="doc_ai_instruction")
+            doc_extract=st.form_submit_button("✨ Extraire et remplir la fiche documentaire",disabled=doc_source is None)
+        if doc_extract and doc_source is not None:
+            try:
+                doc_text=_extract_uploaded_ai_document(doc_source)
+                if not doc_text.strip(): raise RuntimeError("Aucun texte exploitable ; OCR requis pour un PDF scanné.")
                 doc_fields=["titre","auteurs","annee","type_document","domaine","thematique","inventaire","cote","isbn","editeur","localisation","mots_cles","exemplaires","disponibles","etat","format_document","resume","observations"]
-                doc_prompt=(
-                    "Tu es documentaliste scientifique. Analyse le document fourni et retourne UNIQUEMENT un objet JSON valide, sans markdown ni texte autour. "
-                    "Utilise exactement ces clés : "+", ".join(doc_fields)+". "
-                    "Renseigne chaque champ uniquement avec une information présente dans le document ou clairement identifiable à partir de son contenu. "
-                    "titre : reproduis le titre complet et exact, sans le raccourcir. auteurs : reproduis les noms dans l'ordre indiqué. "
-                    "annee : année de publication, soutenance ou édition explicitement indiquée, sous forme de 4 chiffres ; null si elle est absente. "
-                    "type_document : choisis une seule valeur parmi Livre, Article scientifique, Rapport, Mémoire, Thèse, Document technique, Publication scientifique, Brochure, Revue, Autre. "
-                    "Choisis Thèse ou Mémoire si la page de titre, la couverture ou le texte indique explicitement une thèse ou un mémoire. "
-                    "domaine : discipline scientifique (par exemple Sciences Agronomiques seulement si le document l'indique ou si son contenu l'établit clairement). "
-                    "thematique : sujet scientifique précis (par exemple Malherbologie seulement si le document le permet). "
-                    "inventaire, cote, isbn, editeur et localisation : uniquement si ces informations sont imprimées/indiquées dans le document. "
-                    "mots_cles : mots-clés du document, sous forme d'une chaîne séparée par des virgules ; s'il n'y en a pas, chaîne vide. "
-                    "exemplaires et disponibles : nombres de gestion, retourne 1 pour chacun si le document ne donne aucune indication. "
-                    "etat : retourne Bon comme valeur initiale de catalogage. format_document : retourne Papier si le fichier décrit un ouvrage imprimé, Numérique si le document est manifestement une publication numérique, sinon chaîne vide. "
-                    "resume : utilise le résumé/abstract présent ; à défaut, donne une description très brève uniquement fondée sur le contenu réellement fourni, sans extrapolation. "
-                    "observations : rédige une note documentaire courte et utile à partir des éléments effectivement visibles dans le document : nature précise du document, contexte institutionnel ou scientifique, zone/période d’étude, approche ou méthodologie, structure/annexes, particularité de catalogage ou limite de lecture. Ne répète pas simplement le résumé et n'invente aucune information. Si aucun élément distinctif n'est réellement repérable, laisse une chaîne vide. "
-                    "N'invente jamais de nom, année, ISBN, éditeur, cote, inventaire, localisation, mot-clé ou référence. Pour toute information absente ou incertaine, retourne une chaîne vide (annee peut être null). "
-                    f"Consigne complémentaire : {doc_instruction.strip() or 'Extrais les métadonnées bibliographiques sans rien inventer.'}\n\n"
-                    "TEXTE SOURCE DU DOCUMENT :\n"+doc_text[:24000]
-                )
+                doc_prompt=("À partir du texte fourni, retourne UNIQUEMENT un JSON valide avec exactement ces clés : "+", ".join(doc_fields)+". "
+                    "Ne complète aucune donnée bibliographique absente par supposition. Année = null si absente. Nombre d’exemplaires et disponibles = 1 seulement comme valeur initiale de gestion si le document ne précise pas ces nombres. État = Bon et format = Papier uniquement si le document est manifestement un ouvrage papier, sinon chaîne vide. "
+                    "Type parmi Livre, Article scientifique, Rapport, Mémoire, Thèse, Document technique, Publication scientifique, Brochure, Revue, Autre. "
+                    f"Consigne : {doc_instruction}\n\nTEXTE SOURCE :\n{doc_text[:18000]}")
                 with st.spinner("Extraction des métadonnées bibliographiques…"):
                     vals=_extract_metadata_with_ai(doc_prompt)
-                if not isinstance(vals, dict):
-                    raise RuntimeError("La réponse IA n'est pas structurée en champs bibliographiques. Réessayez.")
-                aliases={"titre":"title","auteurs":"authors","annee":"year","type_document":"type","domaine":"domain","thematique":"theme","inventaire":"inventory","editeur":"publisher","localisation":"location","mots_cles":"keywords","exemplaires":"copies","disponibles":"available","etat":"state","format_document":"format","resume":"summary","observations":"observations"}
-                allowed_types=["Livre","Article scientifique","Rapport","Mémoire","Thèse","Document technique","Publication scientifique","Brochure","Revue","Autre"]
+                if not isinstance(vals, dict): raise RuntimeError("La réponse IA n'est pas structurée en champs bibliographiques.")
                 for fld in doc_fields:
                     val=vals.get(fld,"")
                     if fld=="annee":
-                        match=re.search(r"\b(?:19|20)\d{2}\b",str(val or ""))
-                        val=match.group(0) if match and 1900 <= int(match.group(0)) <= 2100 else ""
+                        try: val=str(int(val)) if val not in (None,"") else ""
+                        except (ValueError,TypeError): val=""
+                        if val and not (1900 <= int(val) <= 2100): val=""
                     elif fld in ("exemplaires","disponibles"):
                         try: val=max(0,int(val)) if val not in (None,"") else 1
                         except (ValueError,TypeError): val=1
-                    elif isinstance(val,list):
-                        val=", ".join(str(x).strip() for x in val if str(x).strip())
-                    elif isinstance(val,dict):
-                        val=""
-                    elif val is None:
-                        val=""
-                    else:
-                        val=str(val).strip()
-                    if fld=="type_document" and val not in allowed_types:
-                        # Ne force pas « Livre » lorsqu'aucun type n'est démontré.
-                        val="Livre" if not val else "Autre"
+                    elif val is None: val=""
+                    else: val=str(val)
+                    aliases={"titre":"title","auteurs":"authors","annee":"year","type_document":"type","domaine":"domain","thematique":"theme","inventaire":"inventory","editeur":"publisher","localisation":"location","mots_cles":"keywords","exemplaires":"copies","disponibles":"available","etat":"state","format_document":"format","resume":"summary","observations":"observations"}
+                    target_key=aliases.get(fld,fld)
+                    if fld=="type_document" and val not in ["Livre","Article scientifique","Rapport","Mémoire","Thèse","Document technique","Publication scientifique","Brochure","Revue","Autre"]: val="Livre"
                     if fld=="etat" and val not in ["Bon","Moyen","À restaurer","Endommagé"]: val="Bon"
                     if fld=="format_document" and val not in ["Papier","Numérique","Papier + numérique"]: val="Papier"
-                    if fld=="observations" and not str(val or "").strip():
-                        # Garantit une note de catalogage utile sans inventer de donnée.
-                        facts=[]
-                        if str(vals.get("type_document") or "").strip(): facts.append(f"Type identifié : {str(vals.get('type_document')).strip()}")
-                        if str(vals.get("annee") or "").strip(): facts.append(f"Année indiquée dans la source : {str(vals.get('annee')).strip()}")
-                        if str(vals.get("domaine") or "").strip(): facts.append(f"Domaine : {str(vals.get('domaine')).strip()}")
-                        if str(vals.get("thematique") or "").strip(): facts.append(f"Thématique : {str(vals.get('thematique')).strip()}")
-                        missing=[label for key,label in (("isbn","ISBN/référence"),("editeur","éditeur"),("cote","cote"),("inventaire","numéro d’inventaire"),("localisation","localisation")) if not str(vals.get(key) or "").strip()]
-                        note="Éléments de catalogage relevés dans le document : "+" ; ".join(facts) if facts else "Document source analysé pour le catalogage."
-                        if missing: note += ". À compléter si disponible : "+", ".join(missing)+"."
-                        val=note
-                    if fld=="exemplaires": val=max(1,int(val))
-                    if fld=="disponibles": val=min(int(val),int(st.session_state.get("doc_new_copies",1) or 1))
-                    target_key=aliases.get(fld,fld)
                     st.session_state[f"doc_new_{target_key}"]=val
-                if doc_source_link:
-                    st.session_state["documentation_complete_link"] = doc_source_link
-                st.session_state["doc_ai_prefill_notice"]=f"Fiche préremplie à partir de {doc_source.name}. Le lien Drive fourni a été conservé en priorité. Vérifiez les données, notamment les observations."
+                st.session_state["doc_ai_prefill_notice"]=f"Fiche préremplie à partir de {doc_source.name}. Vérifiez les données."
                 st.rerun()
-              except Exception as exc: st.error(f"Extraction impossible : {exc}")
+            except Exception as exc: st.error(f"Extraction impossible : {exc}")
         if st.session_state.get("doc_ai_prefill_notice"): st.success(st.session_state["doc_ai_prefill_notice"])
     with st.form("documentation_complete_form"):
 
@@ -4246,9 +4114,9 @@ def render_documentations():
                 c1,c2=st.columns(2)
                 etat=c1.selectbox("État",["Bon","Moyen","À restaurer","Endommagé"],key="doc_new_state"); format_doc=c2.selectbox("Format",["Papier","Numérique","Papier + numérique"],key="doc_new_format")
                 resume=st.text_area("Résumé / description",key="doc_new_summary")
-                lien=google_drive_link_input("Lien du document / Google Drive (référence à privilégier)",key="documentation_complete_link",help_text="Privilégiez le lien de partage Google Drive ou une URL pérenne. Le lien sera enregistré dans le catalogue et affiché comme référence principale.")
-                observations_doc=st.text_area("Observations sur le document",key="doc_new_observations",help="Note documentaire factuelle : contexte, méthodologie, zone/période, annexes ou particularités utiles, sans information inventée.")
-                doc_file=st.file_uploader("Copie locale PDF ou Word (facultatif)",type=["pdf","docx"],key="doc_new_attachment",help="Le dépôt d’une copie locale est facultatif. Privilégiez le lien Drive ci-dessus ; si une copie est ajoutée, elle sera conservée dans le stockage de l’application.")
+                lien=google_drive_link_input("Lien du document / Google Drive",key="documentation_complete_link")
+                observations_doc=st.text_area("Observations sur le document",key="doc_new_observations")
+                doc_file=st.file_uploader("Joindre le fichier PDF ou Word (.pdf, .docx)",type=["pdf","docx"],key="doc_new_attachment",help="Le fichier sera conservé dans le stockage sécurisé lors de l’enregistrement.")
         consultation_values=[]
         for i in range(int(consultation_count)):
             n=i+1
@@ -4358,9 +4226,9 @@ def render_documentations():
             edit_copies=c1.number_input("Nombre d’exemplaires",1,10000,value=int(item.get("exemplaires") or 1))
             edit_available=c2.number_input("Exemplaires disponibles",0,10000,value=int(item.get("disponibles") or 0))
             edit_summary=st.text_area("Résumé / description",value=item.get("resume") or "")
-            edit_link=google_drive_link_input("Lien Google Drive / URL (référence à privilégier)",value=item.get("lien") or "",key=f"documentation_edit_link_{item_id}",help_text="Le lien partagé est la référence principale du document.")
-            edit_notes=st.text_area("Observations",value=item.get("observations") or "",help="Note documentaire factuelle, sans information inventée.")
-            edit_file=st.file_uploader("Copie locale PDF ou Word (facultatif)",type=["pdf","docx"],key=f"documentation_edit_file_{item_id}")
+            edit_file=st.file_uploader("Remplacer / joindre le fichier PDF ou Word",type=["pdf","docx"],key=f"documentation_edit_file_{item_id}")
+            edit_link=google_drive_link_input("Lien / référence web / document Drive",value=item.get("lien") or "",key=f"documentation_edit_link_{item_id}")
+            edit_notes=st.text_area("Observations",value=item.get("observations") or "")
             edit_saved=st.form_submit_button("💾 Enregistrer les modifications",type="primary",use_container_width=True)
         if edit_saved:
             if not edit_title.strip():
@@ -4669,111 +4537,56 @@ def _scientific_record_manager(table, type_column, type_value, key_prefix):
 
 
 def _scientific_document_prefill(form_prefix, expected_type):
-    """Lit un PDF/DOCX puis préremplit les widgets de la fiche scientifique ciblée."""
+    """Formulaire d'import compact : le fichier n'est traité qu'après validation."""
     st.markdown("**🤖 Remplir cette fiche avec un document**")
-    st.caption("Joignez un PDF ou un document Word (.docx), puis lancez l’extraction. L’IA ne complète pas les informations absentes.")
     with st.form(f"{form_prefix}_source_upload_form", clear_on_submit=False):
-        source_drive_link = google_drive_link_input(
-            "Lien Google Drive / URL du document (à privilégier)",
-            key=f"{form_prefix}_source_drive_link",
-            help_text="Collez le lien partagé du document pour l'enregistrer dans la fiche. Pour l'analyse IA, joignez aussi le fichier PDF/DOCX : les fichiers Drive privés ne sont pas téléchargés automatiquement."
-        )
         upload = st.file_uploader(
-            "Joindre le document source (PDF ou Word .docx)",
-            type=["pdf", "docx"],
+            "Joindre le document source (PDF ou Word .docx)", type=["pdf", "docx"],
             key=f"{form_prefix}_source_file",
-            help="Taille maximale acceptée par l’application : 200 Mo. Les PDF scannés doivent être OCRisés pour que leur texte soit lisible."
+            help="PDF texte ou DOCX. Taille maximale : 25 Mo. Le fichier est lu une seule fois puis son extraction est mise en cache."
         )
         instruction = st.text_input(
             "Consigne à l’IA (facultatif)",
-            value="Extrais les informations bibliographiques présentes dans le document et remplis les champs correspondants sans rien inventer.",
+            value="Extrais les informations nécessaires et remplis les champs de la fiche.",
             key=f"{form_prefix}_source_instruction"
         )
-        extract_clicked = st.form_submit_button("✨ Extraire et remplir les champs", type="primary")
-
-    if extract_clicked:
-        if source_drive_link:
-            st.session_state[f"{form_prefix}_lien"] = source_drive_link
-        if upload is None:
-            if source_drive_link:
-                st.info("Le lien Drive sera repris dans la fiche. Pour extraire automatiquement les champs, joignez également une copie PDF ou Word : l'application ne télécharge pas directement les fichiers privés de Drive.")
-            else:
-                st.warning("Veuillez joindre un PDF ou Word, ou coller un lien Drive à conserver dans la fiche.")
-        else:
-            try:
-                with st.spinner(f"Lecture de « {upload.name} »…"):
-                    document_text = _extract_uploaded_ai_document(upload)
-                if not document_text or not document_text.strip():
-                    raise RuntimeError("Aucun texte exploitable n’a été trouvé. Pour un PDF scanné, lancez d’abord un OCR puis joignez le PDF OCRisé.")
-
-                fields = [
-                    "titre", "auteurs", "annee", "domaine", "projet", "public_cible",
-                    "resume", "mots_cles", "reference", "lien", "statut", "observations"
-                ]
-                task = (
-                    "Tu es un assistant d'extraction bibliographique pour le registre CRA/ISRA. "
-                    f"La fiche à remplir appartient à la rubrique « {expected_type} ». "
-                    "Analyse uniquement le texte du document fourni et retourne UN SEUL objet JSON valide, sans markdown ni commentaire. "
-                    "Le JSON doit contenir exactement les clés suivantes : " + ", ".join(fields) + ". "
-                    "Pour chaque champ, retourne une chaîne de caractères, sauf annee qui peut être null. "
-                    "titre : titre exact du document; auteurs : noms tels qu'ils apparaissent; annee : année de publication, soutenance ou création explicitement mentionnée (4 chiffres), jamais l'année actuelle; "
-                    "domaine : domaine explicitement identifiable dans le document; projet : uniquement si un projet est nommé; "
-                    "public_cible : uniquement s'il est indiqué; resume : résumé fidèle, sans ajouter d'information; "
-                    "mots_cles : mots-clés explicites séparés par des virgules; reference : référence bibliographique ou DOI uniquement s'il est écrit; "
-                    "lien : URL ou lien explicitement présent dans le texte, sinon chaîne vide; "
-                    "statut : utilise « Disponible » par défaut; observations : rédige une note courte et utile fondée sur le document (contexte, portée, zone/période, méthodologie, nature du résultat, limites explicitement signalées ou éléments bibliographiques particuliers). Ne répète pas le résumé, ne transforme pas une hypothèse en fait et n'invente aucune donnée. Si aucun élément distinctif n'est repérable, laisse vide. "
-                    "RÈGLE ABSOLUE : n'invente aucun auteur, date, domaine, projet, public cible, DOI, URL ou fait. "
-                    "Toute information absente ou incertaine doit être retournée comme chaîne vide; annee absente doit être null. "
-                    f"Consigne complémentaire de l’utilisateur : {instruction.strip() or 'Aucune'}.\n\n"
-                    "TEXTE DU DOCUMENT :\n" + document_text[:24000]
-                )
-                with st.spinner("Extraction des métadonnées bibliographiques avec l’IA…"):
-                    values = _extract_metadata_with_ai(task)
-                if not isinstance(values, dict):
-                    raise RuntimeError("La réponse de l’IA n’est pas structurée. Réessayez avec le même document.")
-
-                # Écrit les valeurs dans les mêmes clés que les widgets du formulaire métier.
-                for field in fields:
-                    value = values.get(field, "")
-                    if field == "annee":
-                        match = re.search(r"\b(?:19|20)\d{2}\b", str(value or ""))
-                        value = match.group(0) if match else ""
-                    elif value is None:
-                        value = ""
-                    elif isinstance(value, (dict, list)):
-                        value = ", ".join(str(x) for x in value) if isinstance(value, list) else ""
-                    else:
-                        value = str(value).strip()
-                    if field == "statut" and value not in {"Disponible", "En préparation", "Archivé"}:
-                        value = "Disponible"
-                    st.session_state[f"{form_prefix}_{field}"] = value
-
-                if not str(st.session_state.get(f"{form_prefix}_observations", "") or "").strip():
-                    # Note de traçabilité factuelle si l'IA n'a pas produit d'observation.
-                    note_parts = [f"Document analysé pour la rubrique {expected_type}."]
-                    extracted_domain = str(values.get("domaine") or "").strip()
-                    extracted_year = str(values.get("annee") or "").strip()
-                    if extracted_domain:
-                        note_parts.append(f"Domaine mentionné : {extracted_domain}.")
-                    if extracted_year:
-                        note_parts.append(f"Année explicitement relevée : {extracted_year}.")
-                    note_parts.append("Les informations bibliographiques non repérées dans le texte source n'ont pas été inventées.")
-                    st.session_state[f"{form_prefix}_observations"] = " ".join(note_parts)
-
-                if source_drive_link:
-                    st.session_state[f"{form_prefix}_lien"] = source_drive_link
-                st.session_state[f"{form_prefix}_prefill_notice"] = (
-                    f"Les champs disponibles ont été extraits de « {upload.name} ». "
-                    "Le lien Drive fourni a été conservé comme référence prioritaire. Les informations absentes ont été laissées vides. Vérifiez notamment les observations avant l’enregistrement."
-                )
-                st.rerun()
-            except Exception as exc:
-                st.error(f"Extraction impossible : {exc}")
-
+        extract_clicked = st.form_submit_button("✨ Extraire et remplir les champs", type="secondary", disabled=upload is None)
+    if extract_clicked and upload is not None:
+        try:
+            text = _extract_uploaded_ai_document(upload)
+            if not text.strip():
+                raise RuntimeError("Aucun texte exploitable. Si le PDF est scanné, utilisez une version OCRisée.")
+            fields = ["titre", "auteurs", "annee", "domaine", "projet", "public_cible", "resume", "mots_cles", "reference", "lien", "statut", "observations"]
+            task = (
+                f"Tu extrais les métadonnées d'un document destiné à la sous-rubrique « {expected_type} » du registre Résultats scientifiques CRA/ISRA. "
+                "Retourne UNIQUEMENT un objet JSON valide, sans markdown, avec exactement ces clés : " + ", ".join(fields) + ". "
+                "Règles : retranscris fidèlement le document; année de publication/soutenance/création et non l'année actuelle; "
+                "résumé fidèle; mots-clés séparés par des virgules; référence/DOI seulement si explicitement indiqué; lien vide si aucun lien fourni. "
+                "Ne déduis aucun nom, date, projet, DOI ou fait. Information absente = chaîne vide; année absente = null. "
+                f"Consigne complémentaire : {instruction}\n\nDOCUMENT SOURCE :\n{text[:18000]}"
+            )
+            with st.spinner("Extraction des informations bibliographiques…"):
+                values = _extract_metadata_with_ai(task)
+            if not isinstance(values, dict):
+                raise RuntimeError("L’IA n’a pas retourné les champs structurés attendus.")
+            for field in fields:
+                value = values.get(field, "")
+                if field == "annee":
+                    try: value = str(int(value)) if value not in (None, "", "Non renseigné") else ""
+                    except (TypeError, ValueError): value = ""
+                    if value and not (1900 <= int(value) <= 2100): value = ""
+                elif value is None: value = ""
+                else: value = str(value)
+                if field == "statut" and value not in {"Disponible", "En préparation", "Archivé"}: value = "Disponible"
+                st.session_state[f"{form_prefix}_{field}"] = value
+            st.session_state[f"{form_prefix}_prefill_notice"] = f"Champs extraits de {upload.name}. Vérifiez puis enregistrez."
+            st.rerun()
+        except Exception as exc:
+            st.error(f"Extraction impossible : {exc}")
     notice = st.session_state.get(f"{form_prefix}_prefill_notice")
-    if notice:
-        st.success(notice)
-    st.caption("L’extraction préremplit la fiche sans l’enregistrer. Vérifiez les informations puis cliquez sur « Enregistrer ».")
+    if notice: st.success(notice)
+    st.caption("L’IA préremplit uniquement les champs ; elle n’enregistre rien automatiquement.")
+
 
 def render_scientific_results():
     """Espace Résultats scientifiques organisé en six onglets métier."""
