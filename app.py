@@ -4129,15 +4129,25 @@ def render_documentations():
     if mode.startswith("Créer"):
         st.markdown("**🤖 Préremplir la fiche à partir d’un PDF ou Word**")
         with st.form("documentation_ai_source_form"):
-            doc_source=st.file_uploader("Joindre le document (PDF ou Word .docx)",type=["pdf","docx"],key="doc_ai_source_file",help="200 Mo maximum. Le texte extrait est mis en cache pour éviter les lectures répétées.")
-            doc_instruction=st.text_input("Consigne à l’IA (facultatif)",value="Extrais les métadonnées bibliographiques sans rien inventer.",key="doc_ai_instruction")
+            doc_source_link=google_drive_link_input(
+                "Lien Google Drive / URL du document (à privilégier)",
+                key="doc_ai_source_drive_link",
+                help_text="Collez de préférence le lien de partage Drive. Il sera repris dans la fiche documentaire. Le lien est enregistré comme référence ; l’accès au fichier Drive n’est pas téléchargé automatiquement."
+            )
+            doc_source=st.file_uploader("Fichier source pour l’analyse IA (facultatif si vous ne souhaitez que cataloguer le lien)",type=["pdf","docx"],key="doc_ai_source_file",help="PDF ou Word .docx, 200 Mo maximum. Le fichier local sert à l’extraction IA ; le lien Drive reste la référence privilégiée dans le catalogue.")
+            doc_instruction=st.text_input("Consigne à l’IA (facultatif)",value="Extrais les métadonnées bibliographiques sans rien inventer et rédige une observation documentaire factuelle.",key="doc_ai_instruction")
             # Ne jamais désactiver le bouton en fonction du fichier : dans un formulaire
             # Streamlit, le changement du téléverseur ne provoque pas de rerun autonome.
             # Un bouton désactivé ici peut donc rester désactivé même après sélection du fichier.
             doc_extract=st.form_submit_button("✨ Extraire et remplir la fiche documentaire")
         if doc_extract:
+            if doc_source_link:
+                st.session_state["documentation_complete_link"] = doc_source_link
             if doc_source is None:
-                st.warning("Veuillez d’abord joindre un fichier PDF ou Word (.docx), puis cliquer sur Extraire.")
+                if doc_source_link:
+                    st.info("Le lien Drive a été repris dans la fiche. Pour extraire automatiquement les métadonnées, joignez également une copie PDF ou Word : l’application ne télécharge pas directement les fichiers privés de Drive.")
+                else:
+                    st.warning("Joignez un PDF ou Word pour lancer l’extraction IA, ou collez un lien Drive pour le conserver comme référence dans la fiche.")
             else:
               try:
                 with st.spinner("Lecture du document et extraction des métadonnées…"):
@@ -4159,7 +4169,7 @@ def render_documentations():
                     "exemplaires et disponibles : nombres de gestion, retourne 1 pour chacun si le document ne donne aucune indication. "
                     "etat : retourne Bon comme valeur initiale de catalogage. format_document : retourne Papier si le fichier décrit un ouvrage imprimé, Numérique si le document est manifestement une publication numérique, sinon chaîne vide. "
                     "resume : utilise le résumé/abstract présent ; à défaut, donne une description très brève uniquement fondée sur le contenu réellement fourni, sans extrapolation. "
-                    "observations : chaîne vide sauf remarque documentaire explicitement utile. "
+                    "observations : rédige une note documentaire courte et utile à partir des éléments effectivement visibles dans le document : nature précise du document, contexte institutionnel ou scientifique, zone/période d’étude, approche ou méthodologie, structure/annexes, particularité de catalogage ou limite de lecture. Ne répète pas simplement le résumé et n'invente aucune information. Si aucun élément distinctif n'est réellement repérable, laisse une chaîne vide. "
                     "N'invente jamais de nom, année, ISBN, éditeur, cote, inventaire, localisation, mot-clé ou référence. Pour toute information absente ou incertaine, retourne une chaîne vide (annee peut être null). "
                     f"Consigne complémentaire : {doc_instruction.strip() or 'Extrais les métadonnées bibliographiques sans rien inventer.'}\n\n"
                     "TEXTE SOURCE DU DOCUMENT :\n"+doc_text[:24000]
@@ -4191,11 +4201,24 @@ def render_documentations():
                         val="Livre" if not val else "Autre"
                     if fld=="etat" and val not in ["Bon","Moyen","À restaurer","Endommagé"]: val="Bon"
                     if fld=="format_document" and val not in ["Papier","Numérique","Papier + numérique"]: val="Papier"
+                    if fld=="observations" and not str(val or "").strip():
+                        # Garantit une note de catalogage utile sans inventer de donnée.
+                        facts=[]
+                        if str(vals.get("type_document") or "").strip(): facts.append(f"Type identifié : {str(vals.get('type_document')).strip()}")
+                        if str(vals.get("annee") or "").strip(): facts.append(f"Année indiquée dans la source : {str(vals.get('annee')).strip()}")
+                        if str(vals.get("domaine") or "").strip(): facts.append(f"Domaine : {str(vals.get('domaine')).strip()}")
+                        if str(vals.get("thematique") or "").strip(): facts.append(f"Thématique : {str(vals.get('thematique')).strip()}")
+                        missing=[label for key,label in (("isbn","ISBN/référence"),("editeur","éditeur"),("cote","cote"),("inventaire","numéro d’inventaire"),("localisation","localisation")) if not str(vals.get(key) or "").strip()]
+                        note="Éléments de catalogage relevés dans le document : "+" ; ".join(facts) if facts else "Document source analysé pour le catalogage."
+                        if missing: note += ". À compléter si disponible : "+", ".join(missing)+"."
+                        val=note
                     if fld=="exemplaires": val=max(1,int(val))
                     if fld=="disponibles": val=min(int(val),int(st.session_state.get("doc_new_copies",1) or 1))
                     target_key=aliases.get(fld,fld)
                     st.session_state[f"doc_new_{target_key}"]=val
-                st.session_state["doc_ai_prefill_notice"]=f"Fiche préremplie à partir de {doc_source.name}. Vérifiez les données."
+                if doc_source_link:
+                    st.session_state["documentation_complete_link"] = doc_source_link
+                st.session_state["doc_ai_prefill_notice"]=f"Fiche préremplie à partir de {doc_source.name}. Le lien Drive fourni a été conservé en priorité. Vérifiez les données, notamment les observations."
                 st.rerun()
               except Exception as exc: st.error(f"Extraction impossible : {exc}")
         if st.session_state.get("doc_ai_prefill_notice"): st.success(st.session_state["doc_ai_prefill_notice"])
@@ -4223,9 +4246,9 @@ def render_documentations():
                 c1,c2=st.columns(2)
                 etat=c1.selectbox("État",["Bon","Moyen","À restaurer","Endommagé"],key="doc_new_state"); format_doc=c2.selectbox("Format",["Papier","Numérique","Papier + numérique"],key="doc_new_format")
                 resume=st.text_area("Résumé / description",key="doc_new_summary")
-                lien=google_drive_link_input("Lien du document / Google Drive",key="documentation_complete_link")
-                observations_doc=st.text_area("Observations sur le document",key="doc_new_observations")
-                doc_file=st.file_uploader("Joindre le fichier PDF ou Word (.pdf, .docx)",type=["pdf","docx"],key="doc_new_attachment",help="Le fichier sera conservé dans le stockage sécurisé lors de l’enregistrement.")
+                lien=google_drive_link_input("Lien du document / Google Drive (référence à privilégier)",key="documentation_complete_link",help_text="Privilégiez le lien de partage Google Drive ou une URL pérenne. Le lien sera enregistré dans le catalogue et affiché comme référence principale.")
+                observations_doc=st.text_area("Observations sur le document",key="doc_new_observations",help="Note documentaire factuelle : contexte, méthodologie, zone/période, annexes ou particularités utiles, sans information inventée.")
+                doc_file=st.file_uploader("Copie locale PDF ou Word (facultatif)",type=["pdf","docx"],key="doc_new_attachment",help="Le dépôt d’une copie locale est facultatif. Privilégiez le lien Drive ci-dessus ; si une copie est ajoutée, elle sera conservée dans le stockage de l’application.")
         consultation_values=[]
         for i in range(int(consultation_count)):
             n=i+1
@@ -4335,9 +4358,9 @@ def render_documentations():
             edit_copies=c1.number_input("Nombre d’exemplaires",1,10000,value=int(item.get("exemplaires") or 1))
             edit_available=c2.number_input("Exemplaires disponibles",0,10000,value=int(item.get("disponibles") or 0))
             edit_summary=st.text_area("Résumé / description",value=item.get("resume") or "")
-            edit_file=st.file_uploader("Remplacer / joindre le fichier PDF ou Word",type=["pdf","docx"],key=f"documentation_edit_file_{item_id}")
-            edit_link=google_drive_link_input("Lien / référence web / document Drive",value=item.get("lien") or "",key=f"documentation_edit_link_{item_id}")
-            edit_notes=st.text_area("Observations",value=item.get("observations") or "")
+            edit_link=google_drive_link_input("Lien Google Drive / URL (référence à privilégier)",value=item.get("lien") or "",key=f"documentation_edit_link_{item_id}",help_text="Le lien partagé est la référence principale du document.")
+            edit_notes=st.text_area("Observations",value=item.get("observations") or "",help="Note documentaire factuelle, sans information inventée.")
+            edit_file=st.file_uploader("Copie locale PDF ou Word (facultatif)",type=["pdf","docx"],key=f"documentation_edit_file_{item_id}")
             edit_saved=st.form_submit_button("💾 Enregistrer les modifications",type="primary",use_container_width=True)
         if edit_saved:
             if not edit_title.strip():
@@ -4650,6 +4673,11 @@ def _scientific_document_prefill(form_prefix, expected_type):
     st.markdown("**🤖 Remplir cette fiche avec un document**")
     st.caption("Joignez un PDF ou un document Word (.docx), puis lancez l’extraction. L’IA ne complète pas les informations absentes.")
     with st.form(f"{form_prefix}_source_upload_form", clear_on_submit=False):
+        source_drive_link = google_drive_link_input(
+            "Lien Google Drive / URL du document (à privilégier)",
+            key=f"{form_prefix}_source_drive_link",
+            help_text="Collez le lien partagé du document pour l'enregistrer dans la fiche. Pour l'analyse IA, joignez aussi le fichier PDF/DOCX : les fichiers Drive privés ne sont pas téléchargés automatiquement."
+        )
         upload = st.file_uploader(
             "Joindre le document source (PDF ou Word .docx)",
             type=["pdf", "docx"],
@@ -4664,8 +4692,13 @@ def _scientific_document_prefill(form_prefix, expected_type):
         extract_clicked = st.form_submit_button("✨ Extraire et remplir les champs", type="primary")
 
     if extract_clicked:
+        if source_drive_link:
+            st.session_state[f"{form_prefix}_lien"] = source_drive_link
         if upload is None:
-            st.warning("Veuillez d’abord joindre un fichier PDF ou Word (.docx), puis cliquer sur « Extraire et remplir les champs ».")
+            if source_drive_link:
+                st.info("Le lien Drive sera repris dans la fiche. Pour extraire automatiquement les champs, joignez également une copie PDF ou Word : l'application ne télécharge pas directement les fichiers privés de Drive.")
+            else:
+                st.warning("Veuillez joindre un PDF ou Word, ou coller un lien Drive à conserver dans la fiche.")
         else:
             try:
                 with st.spinner(f"Lecture de « {upload.name} »…"):
@@ -4688,7 +4721,7 @@ def _scientific_document_prefill(form_prefix, expected_type):
                     "public_cible : uniquement s'il est indiqué; resume : résumé fidèle, sans ajouter d'information; "
                     "mots_cles : mots-clés explicites séparés par des virgules; reference : référence bibliographique ou DOI uniquement s'il est écrit; "
                     "lien : URL ou lien explicitement présent dans le texte, sinon chaîne vide; "
-                    "statut : utilise « Disponible » par défaut; observations : uniquement des remarques explicitement utiles et présentes dans le document. "
+                    "statut : utilise « Disponible » par défaut; observations : rédige une note courte et utile fondée sur le document (contexte, portée, zone/période, méthodologie, nature du résultat, limites explicitement signalées ou éléments bibliographiques particuliers). Ne répète pas le résumé, ne transforme pas une hypothèse en fait et n'invente aucune donnée. Si aucun élément distinctif n'est repérable, laisse vide. "
                     "RÈGLE ABSOLUE : n'invente aucun auteur, date, domaine, projet, public cible, DOI, URL ou fait. "
                     "Toute information absente ou incertaine doit être retournée comme chaîne vide; annee absente doit être null. "
                     f"Consigne complémentaire de l’utilisateur : {instruction.strip() or 'Aucune'}.\n\n"
@@ -4715,9 +4748,23 @@ def _scientific_document_prefill(form_prefix, expected_type):
                         value = "Disponible"
                     st.session_state[f"{form_prefix}_{field}"] = value
 
+                if not str(st.session_state.get(f"{form_prefix}_observations", "") or "").strip():
+                    # Note de traçabilité factuelle si l'IA n'a pas produit d'observation.
+                    note_parts = [f"Document analysé pour la rubrique {expected_type}."]
+                    extracted_domain = str(values.get("domaine") or "").strip()
+                    extracted_year = str(values.get("annee") or "").strip()
+                    if extracted_domain:
+                        note_parts.append(f"Domaine mentionné : {extracted_domain}.")
+                    if extracted_year:
+                        note_parts.append(f"Année explicitement relevée : {extracted_year}.")
+                    note_parts.append("Les informations bibliographiques non repérées dans le texte source n'ont pas été inventées.")
+                    st.session_state[f"{form_prefix}_observations"] = " ".join(note_parts)
+
+                if source_drive_link:
+                    st.session_state[f"{form_prefix}_lien"] = source_drive_link
                 st.session_state[f"{form_prefix}_prefill_notice"] = (
                     f"Les champs disponibles ont été extraits de « {upload.name} ». "
-                    "Les informations absentes ont été laissées vides. Vérifiez la fiche avant de l’enregistrer."
+                    "Le lien Drive fourni a été conservé comme référence prioritaire. Les informations absentes ont été laissées vides. Vérifiez notamment les observations avant l’enregistrement."
                 )
                 st.rerun()
             except Exception as exc:
