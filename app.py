@@ -3317,14 +3317,21 @@ def _gemini_metadata_json_cached(prompt, api_key, model):
         headers={"Content-Type": "application/json", "x-goog-api-key": api_key},
         method="POST",
     )
-    try:
-        with urllib.request.urlopen(request, timeout=40) as response:
-            data = json.loads(response.read().decode("utf-8"))
-    except urllib.error.HTTPError as exc:
-        detail = exc.read().decode("utf-8", errors="replace")[:700]
-        raise RuntimeError(f"Erreur Gemini HTTP {exc.code} : {detail}") from exc
-    except Exception as exc:
-        raise RuntimeError(f"Gemini n'a pas répondu correctement : {exc}") from exc
+    data = None
+    for attempt in range(3):
+        try:
+            with urllib.request.urlopen(request, timeout=40) as response:
+                data = json.loads(response.read().decode("utf-8"))
+            break
+        except urllib.error.HTTPError as exc:
+            detail = exc.read().decode("utf-8", errors="replace")[:700]
+            if exc.code == 503 and attempt < 2:
+                # Les 503 Gemini correspondent souvent à une surcharge passagère.
+                time.sleep(1.0 * (2 ** attempt))
+                continue
+            raise RuntimeError(f"Erreur Gemini HTTP {exc.code} : {detail}") from exc
+        except Exception as exc:
+            raise RuntimeError(f"Gemini n'a pas répondu correctement : {exc}") from exc
     candidates = data.get("candidates") or []
     if not candidates:
         raise RuntimeError("Gemini n'a renvoyé aucun résultat. Vérifiez la clé API et le quota.")
@@ -3349,7 +3356,19 @@ def _extract_metadata_with_ai(prompt):
     if not api_key:
         raise RuntimeError("La clé Gemini n'est pas configurée. Ajoutez GEMINI_API_KEY dans les secrets Streamlit.")
     model = (os.getenv("GEMINI_MODEL", "gemini-3.5-flash-lite") or "gemini-3.5-flash-lite").strip()
-    return _gemini_metadata_json_cached(prompt, api_key, model)
+    try:
+        return _gemini_metadata_json_cached(prompt, api_key, model)
+    except RuntimeError as exc:
+        if "HTTP 503" not in str(exc):
+            raise
+        fallback_model = "gemini-3.8-flash" if model != "gemini-3.8-flash" else "gemini-3.5-flash-lite"
+        try:
+            return _gemini_metadata_json_cached(prompt, api_key, fallback_model)
+        except RuntimeError as fallback_exc:
+            raise RuntimeError(
+                f"Gemini est temporairement surchargé sur les modèles {model} et {fallback_model}. "
+                "Réessayez dans quelques instants. Détail : " + str(fallback_exc)
+            ) from fallback_exc
 
 def render_ai_assistant():
     if not CURRENT_USER:
