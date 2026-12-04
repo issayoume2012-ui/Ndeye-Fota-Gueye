@@ -3286,7 +3286,7 @@ def _extract_uploaded_ai_document(uploaded_file):
 
 @st.cache_data(ttl=3600, max_entries=48, show_spinner=False)
 def _gemini_metadata_json_cached(prompt, api_key, model):
-    """Appel Gemini léger, réponse JSON stricte et mise en cache par contenu."""
+    """Extraction bibliographique JSON avec reprise automatique sur erreurs Gemini temporaires."""
     payload = json.dumps({
         "contents": [{"parts": [{"text": prompt}]}],
         "generationConfig": {
@@ -3296,38 +3296,103 @@ def _gemini_metadata_json_cached(prompt, api_key, model):
             "thinkingConfig": {"thinkingLevel": "minimal"},
         },
     }).encode("utf-8")
-    request = urllib.request.Request(
-        f"https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent",
-        data=payload,
-        headers={"Content-Type": "application/json", "x-goog-api-key": api_key},
-        method="POST",
-    )
-    try:
-        with urllib.request.urlopen(request, timeout=40) as response:
-            data = json.loads(response.read().decode("utf-8"))
-    except urllib.error.HTTPError as exc:
-        detail = exc.read().decode("utf-8", errors="replace")[:700]
-        raise RuntimeError(f"Erreur Gemini HTTP {exc.code} : {detail}") from exc
-    except Exception as exc:
-        raise RuntimeError(f"Gemini n'a pas répondu correctement : {exc}") from exc
-    candidates = data.get("candidates") or []
-    if not candidates:
-        raise RuntimeError("Gemini n'a renvoyé aucun résultat. Vérifiez la clé API et le quota.")
-    answer = "".join(part.get("text", "") for part in candidates[0].get("content", {}).get("parts", [])).strip()
-    if not answer:
-        raise RuntimeError("Gemini a renvoyé une réponse vide.")
-    try:
-        return json.loads(answer)
-    except json.JSONDecodeError:
-        # Tolérance aux éventuelles balises Markdown malgré le mode JSON.
-        match = re.search(r"\{.*\}", answer, flags=re.DOTALL)
-        if not match:
-            raise RuntimeError("La réponse de Gemini n'est pas un JSON valide. Réessayez.")
-        try:
-            return json.loads(match.group(0))
-        except json.JSONDecodeError as exc:
-            raise RuntimeError("Le JSON retourné par Gemini est incomplet. Réessayez.") from exc
 
+    # Les modèles de secours sont facultatifs et configurables sans modifier le code.
+    # Exemple dans les secrets Streamlit : GEMINI_FALLBACK_MODELS = "gemini-2.5-flash-lite,gemini-2.5-flash"
+    fallback_value = os.getenv("GEMINI_FALLBACK_MODELS", "")
+    try:
+        if not fallback_value and hasattr(st, "secrets"):
+            fallback_value = st.secrets.get("GEMINI_FALLBACK_MODELS", "")
+    except Exception:
+        fallback_value = ""
+    models = [model] + [m.strip() for m in str(fallback_value).split(",") if m.strip() and m.strip() != model]
+    retryable_statuses = {429, 500, 502, 503, 504}
+    last_error = None
+
+    for model_name in models:
+        request = urllib.request.Request(
+            f"https://generativelanguage.googleapis.com/v1beta/models/{model_name}:generateContent",
+            data=payload,
+            headers={"Content-Type": "application/json", "x-goog-api-key": api_key},
+            method="POST",
+        )
+        # Quatre essais au maximum par modèle : 1, 2 puis 4 secondes entre les essais.
+        for attempt in range(4):
+            try:
+                with urllib.request.urlopen(request, timeout=45) as response:
+                    data = json.loads(response.read().decode("utf-8"))
+                candidates = data.get("candidates") or []
+                if not candidates:
+                    raise RuntimeError("Gemini n'a renvoyé aucun résultat. Vérifiez la clé API et le quota.")
+                answer = "".join(
+                    part.get("text", "")
+                    for part in candidates[0].get("content", {}).get("parts", [])
+                    if isinstance(part, dict)
+                ).strip()
+                if not answer:
+                    raise RuntimeError("Gemini a renvoyé une réponse vide.")
+                try:
+                    return json.loads(answer)
+                except json.JSONDecodeError:
+                    match = re.search(r"\{.*\}", answer, flags=re.DOTALL)
+                    if not match:
+                        raise RuntimeError("La réponse de Gemini n'est pas un JSON valide. Réessayez.")
+                    try:
+                        return json.loads(match.group(0))
+                    except json.JSONDecodeError as exc:
+                        raise RuntimeError("Le JSON retourné par Gemini est incomplet. Réessayez.") from exc
+
+            except urllib.error.HTTPError as exc:
+                try:
+                    raw_detail = exc.read().decode("utf-8", errors="replace")
+                    error_data = json.loads(raw_detail)
+                    google_message = error_data.get("error", {}).get("message", "")
+                    google_status = error_data.get("error", {}).get("status", "")
+                except Exception:
+                    raw_detail = ""
+                    google_message, google_status = "", ""
+                last_error = (exc.code, google_status, google_message or raw_detail[:500], model_name)
+                if exc.code not in retryable_statuses:
+                    break
+                if attempt < 3:
+                    retry_after = exc.headers.get("Retry-After") if exc.headers else None
+                    try:
+                        delay = min(8.0, max(1.0, float(retry_after))) if retry_after else float(2 ** attempt)
+                    except (TypeError, ValueError):
+                        delay = float(2 ** attempt)
+                    time.sleep(delay)
+                    continue
+                break
+            except (urllib.error.URLError, TimeoutError, socket.timeout) as exc:
+                last_error = (None, "NETWORK_ERROR", str(exc), model_name)
+                if attempt < 3:
+                    time.sleep(float(2 ** attempt))
+                    continue
+                break
+
+    if last_error:
+        code, status, message, failed_model = last_error
+        if code == 503:
+            raise RuntimeError(
+                "Le service Gemini est momentanément saturé (HTTP 503). "
+                "Le système a effectué plusieurs tentatives automatiques sans succès. "
+                "Attendez 30 à 60 secondes puis cliquez de nouveau sur « Extraire et remplir ». "
+                "Vous pouvez aussi configurer GEMINI_FALLBACK_MODELS dans les secrets Streamlit. "
+                f"Détail : {message}"
+            )
+        if code == 429:
+            raise RuntimeError(
+                "La limite de requêtes ou le quota Gemini est atteint (HTTP 429). "
+                "Réessayez plus tard ou configurez un modèle de secours dans GEMINI_FALLBACK_MODELS. "
+                f"Détail : {message}"
+            )
+        if code is not None:
+            raise RuntimeError(f"Erreur Gemini HTTP {code} ({status or 'sans statut'}) avec {failed_model} : {message}")
+        raise RuntimeError(
+            "Connexion à Gemini impossible après plusieurs tentatives. Vérifiez la connexion Internet de l'hébergement. "
+            f"Détail : {message}"
+        )
+    raise RuntimeError("Aucun modèle Gemini n'a pu traiter le document. Vérifiez la configuration de l'API.")
 
 def _extract_metadata_with_ai(prompt):
     api_key = _assistant_gemini_key()
