@@ -3092,7 +3092,7 @@ def _ask_gemini(question, context, history):
     api_key = _assistant_gemini_key()
     if not api_key:
         raise RuntimeError("La clé Gemini n'est pas configurée. Ajoutez GEMINI_API_KEY dans les secrets Streamlit.")
-    model = (os.getenv("GEMINI_MODEL", "gemini-3.5-flash-lite") or "gemini-3.5-flash-lite").strip()
+    model = (os.getenv("GEMINI_MODEL", "gemini-2.5-flash-lite") or "gemini-2.5-flash-lite").strip()
     if isinstance(context, dict) and context.get("source") == "document_joint":
         coverage_instruction = "Un fichier PDF ou Word a été joint. Appuie-toi d'abord sur son texte extrait et sur les données explicitement présentes dans le contexte. Ne complète jamais les champs manquants par supposition ; écris « Non renseigné » si l'information est absente. "
     elif isinstance(context, dict) and context.get("source") == "Agrégations calculées localement sur toutes les lignes trouvées":
@@ -3187,7 +3187,7 @@ def _ask_gemini(question, context, history):
 
 
 
-@st.cache_data(ttl=3600, max_entries=24, show_spinner=False)
+@st.cache_data(ttl=3600, max_entries=8, show_spinner=False)
 def _extract_document_bytes_cached(raw, name):
     """Extrait rapidement le texte utile ; limite la lecture des documents volumineux."""
     name = (name or "").lower()
@@ -3279,8 +3279,8 @@ def _extract_uploaded_ai_document(uploaded_file):
     if uploaded_file is None:
         return ""
     raw = uploaded_file.getvalue()
-    if len(raw) > 25 * 1024 * 1024:
-        raise RuntimeError("Le fichier dépasse 25 Mo. Réduisez sa taille avant de le joindre.")
+    if len(raw) > 200 * 1024 * 1024:
+        raise RuntimeError("Le fichier dépasse la limite de 200 Mo. Réduisez sa taille avant de le joindre.")
     return _extract_document_bytes_cached(raw, uploaded_file.name or "document")
 
 
@@ -3291,9 +3291,8 @@ def _gemini_metadata_json_cached(prompt, api_key, model):
         "contents": [{"parts": [{"text": prompt}]}],
         "generationConfig": {
             "temperature": 0,
-            "maxOutputTokens": 1800,
+            "maxOutputTokens": 2400,
             "responseMimeType": "application/json",
-            "thinkingConfig": {"thinkingLevel": "minimal"},
         },
     }).encode("utf-8")
 
@@ -3305,7 +3304,14 @@ def _gemini_metadata_json_cached(prompt, api_key, model):
             fallback_value = st.secrets.get("GEMINI_FALLBACK_MODELS", "")
     except Exception:
         fallback_value = ""
-    models = [model] + [m.strip() for m in str(fallback_value).split(",") if m.strip() and m.strip() != model]
+    configured_fallbacks = [m.strip() for m in str(fallback_value).split(",") if m.strip()]
+    # Repli intégré : si le modèle principal n'est pas disponible, essayer les variantes Flash courantes.
+    if not configured_fallbacks:
+        configured_fallbacks = ["gemini-2.5-flash-lite", "gemini-2.5-flash"]
+    models = []
+    for candidate in [model] + configured_fallbacks:
+        if candidate and candidate not in models:
+            models.append(candidate)
     retryable_statuses = {429, 500, 502, 503, 504}
     last_error = None
 
@@ -3398,7 +3404,7 @@ def _extract_metadata_with_ai(prompt):
     api_key = _assistant_gemini_key()
     if not api_key:
         raise RuntimeError("La clé Gemini n'est pas configurée. Ajoutez GEMINI_API_KEY dans les secrets Streamlit.")
-    model = (os.getenv("GEMINI_MODEL", "gemini-3.5-flash-lite") or "gemini-3.5-flash-lite").strip()
+    model = (os.getenv("GEMINI_MODEL", "gemini-2.5-flash-lite") or "gemini-2.5-flash-lite").strip()
     return _gemini_metadata_json_cached(prompt, api_key, model)
 
 def render_ai_assistant():
@@ -4609,62 +4615,87 @@ def _scientific_record_manager(table, type_column, type_value, key_prefix):
 
 
 def _scientific_document_prefill(form_prefix, expected_type):
-    """Formulaire d'import compact : le fichier n'est traité qu'après validation."""
+    """Lit un PDF/DOCX puis préremplit les widgets de la fiche scientifique ciblée."""
     st.markdown("**🤖 Remplir cette fiche avec un document**")
+    st.caption("Joignez un PDF ou un document Word (.docx), puis lancez l’extraction. L’IA ne complète pas les informations absentes.")
     with st.form(f"{form_prefix}_source_upload_form", clear_on_submit=False):
         upload = st.file_uploader(
-            "Joindre le document source (PDF ou Word .docx)", type=["pdf", "docx"],
+            "Joindre le document source (PDF ou Word .docx)",
+            type=["pdf", "docx"],
             key=f"{form_prefix}_source_file",
-            help="PDF texte ou DOCX. Taille maximale : 25 Mo. Le fichier est lu une seule fois puis son extraction est mise en cache."
+            help="Taille maximale acceptée par l’application : 200 Mo. Les PDF scannés doivent être OCRisés pour que leur texte soit lisible."
         )
         instruction = st.text_input(
             "Consigne à l’IA (facultatif)",
-            value="Extrais les informations nécessaires et remplis les champs de la fiche.",
+            value="Extrais les informations bibliographiques présentes dans le document et remplis les champs correspondants sans rien inventer.",
             key=f"{form_prefix}_source_instruction"
         )
-        # Dans un formulaire Streamlit, ne pas conditionner l'activation du bouton
-        # à la valeur du téléverseur : celle-ci n'est synchronisée qu'à la soumission.
-        extract_clicked = st.form_submit_button("✨ Extraire et remplir les champs", type="secondary")
+        extract_clicked = st.form_submit_button("✨ Extraire et remplir les champs", type="primary")
+
     if extract_clicked:
         if upload is None:
-            st.warning("Veuillez d’abord joindre un fichier PDF ou Word (.docx), puis cliquer sur Extraire.")
+            st.warning("Veuillez d’abord joindre un fichier PDF ou Word (.docx), puis cliquer sur « Extraire et remplir les champs ».")
         else:
-          try:
-            with st.spinner("Lecture du document et extraction des métadonnées…"):
-                text = _extract_uploaded_ai_document(upload)
-            if not text.strip():
-                raise RuntimeError("Aucun texte exploitable. Si le PDF est scanné, utilisez une version OCRisée.")
-            fields = ["titre", "auteurs", "annee", "domaine", "projet", "public_cible", "resume", "mots_cles", "reference", "lien", "statut", "observations"]
-            task = (
-                f"Tu extrais les métadonnées d'un document destiné à la sous-rubrique « {expected_type} » du registre Résultats scientifiques CRA/ISRA. "
-                "Retourne UNIQUEMENT un objet JSON valide, sans markdown, avec exactement ces clés : " + ", ".join(fields) + ". "
-                "Règles : retranscris fidèlement le document; année de publication/soutenance/création et non l'année actuelle; "
-                "résumé fidèle; mots-clés séparés par des virgules; référence/DOI seulement si explicitement indiqué; lien vide si aucun lien fourni. "
-                "Ne déduis aucun nom, date, projet, DOI ou fait. Information absente = chaîne vide; année absente = null. "
-                f"Consigne complémentaire : {instruction}\n\nDOCUMENT SOURCE :\n{text[:18000]}"
-            )
-            with st.spinner("Extraction des informations bibliographiques…"):
-                values = _extract_metadata_with_ai(task)
-            if not isinstance(values, dict):
-                raise RuntimeError("L’IA n’a pas retourné les champs structurés attendus.")
-            for field in fields:
-                value = values.get(field, "")
-                if field == "annee":
-                    try: value = str(int(value)) if value not in (None, "", "Non renseigné") else ""
-                    except (TypeError, ValueError): value = ""
-                    if value and not (1900 <= int(value) <= 2100): value = ""
-                elif value is None: value = ""
-                else: value = str(value)
-                if field == "statut" and value not in {"Disponible", "En préparation", "Archivé"}: value = "Disponible"
-                st.session_state[f"{form_prefix}_{field}"] = value
-            st.session_state[f"{form_prefix}_prefill_notice"] = f"Champs extraits de {upload.name}. Vérifiez puis enregistrez."
-            st.rerun()
-          except Exception as exc:
-            st.error(f"Extraction impossible : {exc}")
-    notice = st.session_state.get(f"{form_prefix}_prefill_notice")
-    if notice: st.success(notice)
-    st.caption("L’IA préremplit uniquement les champs ; elle n’enregistre rien automatiquement.")
+            try:
+                with st.spinner(f"Lecture de « {upload.name} »…"):
+                    document_text = _extract_uploaded_ai_document(upload)
+                if not document_text or not document_text.strip():
+                    raise RuntimeError("Aucun texte exploitable n’a été trouvé. Pour un PDF scanné, lancez d’abord un OCR puis joignez le PDF OCRisé.")
 
+                fields = [
+                    "titre", "auteurs", "annee", "domaine", "projet", "public_cible",
+                    "resume", "mots_cles", "reference", "lien", "statut", "observations"
+                ]
+                task = (
+                    "Tu es un assistant d'extraction bibliographique pour le registre CRA/ISRA. "
+                    f"La fiche à remplir appartient à la rubrique « {expected_type} ». "
+                    "Analyse uniquement le texte du document fourni et retourne UN SEUL objet JSON valide, sans markdown ni commentaire. "
+                    "Le JSON doit contenir exactement les clés suivantes : " + ", ".join(fields) + ". "
+                    "Pour chaque champ, retourne une chaîne de caractères, sauf annee qui peut être null. "
+                    "titre : titre exact du document; auteurs : noms tels qu'ils apparaissent; annee : année de publication, soutenance ou création explicitement mentionnée (4 chiffres), jamais l'année actuelle; "
+                    "domaine : domaine explicitement identifiable dans le document; projet : uniquement si un projet est nommé; "
+                    "public_cible : uniquement s'il est indiqué; resume : résumé fidèle, sans ajouter d'information; "
+                    "mots_cles : mots-clés explicites séparés par des virgules; reference : référence bibliographique ou DOI uniquement s'il est écrit; "
+                    "lien : URL ou lien explicitement présent dans le texte, sinon chaîne vide; "
+                    "statut : utilise « Disponible » par défaut; observations : uniquement des remarques explicitement utiles et présentes dans le document. "
+                    "RÈGLE ABSOLUE : n'invente aucun auteur, date, domaine, projet, public cible, DOI, URL ou fait. "
+                    "Toute information absente ou incertaine doit être retournée comme chaîne vide; annee absente doit être null. "
+                    f"Consigne complémentaire de l’utilisateur : {instruction.strip() or 'Aucune'}.\n\n"
+                    "TEXTE DU DOCUMENT :\n" + document_text[:24000]
+                )
+                with st.spinner("Extraction des métadonnées bibliographiques avec l’IA…"):
+                    values = _extract_metadata_with_ai(task)
+                if not isinstance(values, dict):
+                    raise RuntimeError("La réponse de l’IA n’est pas structurée. Réessayez avec le même document.")
+
+                # Écrit les valeurs dans les mêmes clés que les widgets du formulaire métier.
+                for field in fields:
+                    value = values.get(field, "")
+                    if field == "annee":
+                        match = re.search(r"\b(?:19|20)\d{2}\b", str(value or ""))
+                        value = match.group(0) if match else ""
+                    elif value is None:
+                        value = ""
+                    elif isinstance(value, (dict, list)):
+                        value = ", ".join(str(x) for x in value) if isinstance(value, list) else ""
+                    else:
+                        value = str(value).strip()
+                    if field == "statut" and value not in {"Disponible", "En préparation", "Archivé"}:
+                        value = "Disponible"
+                    st.session_state[f"{form_prefix}_{field}"] = value
+
+                st.session_state[f"{form_prefix}_prefill_notice"] = (
+                    f"Les champs disponibles ont été extraits de « {upload.name} ». "
+                    "Les informations absentes ont été laissées vides. Vérifiez la fiche avant de l’enregistrer."
+                )
+                st.rerun()
+            except Exception as exc:
+                st.error(f"Extraction impossible : {exc}")
+
+    notice = st.session_state.get(f"{form_prefix}_prefill_notice")
+    if notice:
+        st.success(notice)
+    st.caption("L’extraction préremplit la fiche sans l’enregistrer. Vérifiez les informations puis cliquez sur « Enregistrer ».")
 
 def render_scientific_results():
     """Espace Résultats scientifiques organisé en six onglets métier."""
