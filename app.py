@@ -3324,19 +3324,35 @@ def _gemini_metadata_json_cached(prompt, api_key, model):
         method="POST",
     )
     data = None
-    for attempt in range(3):
+    for attempt in range(2):
         try:
-            with urllib.request.urlopen(request, timeout=40) as response:
+            with urllib.request.urlopen(request, timeout=75) as response:
                 data = json.loads(response.read().decode("utf-8"))
             break
         except urllib.error.HTTPError as exc:
             detail = exc.read().decode("utf-8", errors="replace")[:700]
-            if exc.code == 503 and attempt < 2:
-                # Les 503 Gemini correspondent souvent à une surcharge passagère.
-                time.sleep(1.0 * (2 ** attempt))
+            if exc.code == 503 and attempt == 0:
+                time.sleep(1.5)
                 continue
             raise RuntimeError(f"Erreur Gemini HTTP {exc.code} : {detail}") from exc
+        except urllib.error.URLError as exc:
+            if isinstance(exc.reason, (socket.timeout, TimeoutError)) or "timed out" in str(exc).lower():
+                if attempt == 0:
+                    time.sleep(1.5)
+                    continue
+                raise RuntimeError("Délai Gemini dépassé après deux tentatives (75 s chacune).") from exc
+            raise RuntimeError(f"Gemini n'a pas répondu correctement : {exc}") from exc
+        except (TimeoutError, socket.timeout) as exc:
+            if attempt == 0:
+                time.sleep(1.5)
+                continue
+            raise RuntimeError("Délai Gemini dépassé après deux tentatives (75 s chacune).") from exc
         except Exception as exc:
+            if "timed out" in str(exc).lower() or "read operation timed out" in str(exc).lower():
+                if attempt == 0:
+                    time.sleep(1.5)
+                    continue
+                raise RuntimeError("Délai Gemini dépassé après deux tentatives (75 s chacune).") from exc
             raise RuntimeError(f"Gemini n'a pas répondu correctement : {exc}") from exc
     candidates = data.get("candidates") or []
     if not candidates:
@@ -3357,7 +3373,60 @@ def _gemini_metadata_json_cached(prompt, api_key, model):
             raise RuntimeError("Le JSON retourné par Gemini est incomplet. Réessayez.") from exc
 
 
-def _extract_metadata_with_ai(prompt):
+def _local_document_metadata(text, fields):
+    """Récupère localement les métadonnées clairement libellées si l’IA est indisponible."""
+    values = {field: "" for field in fields}
+    lines = [re.sub(r"\s+", " ", line).strip(" \t•-–—") for line in (text or "").splitlines()]
+    lines = [line for line in lines if line]
+    aliases = {
+        "titre": "titre", "title": "titre", "auteurs": "auteurs", "authors": "auteurs",
+        "annee": "annee", "year": "annee", "domaine": "domaine", "domain": "domaine",
+        "projet": "projet", "project": "projet", "public_cible": "public_cible",
+        "thematique": "thematique", "theme": "thematique", "mots_cles": "mots_cles",
+        "keywords": "mots_cles", "resume": "resume", "abstract": "resume",
+        "summary": "resume", "reference": "reference", "doi": "reference",
+        "lien": "lien", "url": "lien", "type_document": "type_document",
+        "type": "type_document", "editeur": "editeur", "publisher": "editeur",
+        "isbn": "isbn", "localisation": "localisation", "location": "localisation",
+    }
+    for line in lines[:100]:
+        match = re.match(r"^([A-Za-zÀ-ÿ _/-]{2,30})\s*[:：]\s*(.+)$", line)
+        if not match:
+            continue
+        key = re.sub(r"[\s/-]+", "_", match.group(1).strip().lower())
+        key = unicodedata.normalize("NFKD", key).encode("ascii", "ignore").decode("ascii")
+        target = aliases.get(key)
+        if not target:
+            for prefix, mapped in (
+                ("titre", "titre"), ("title", "titre"), ("auteur", "auteurs"),
+                ("author", "auteurs"), ("annee", "annee"), ("year", "annee"),
+                ("resume", "resume"), ("abstract", "resume"), ("mot_cle", "mots_cles"),
+                ("keyword", "mots_cles"), ("doi", "reference"),
+            ):
+                if key.startswith(prefix):
+                    target = mapped
+                    break
+        if target and target in values and not values[target]:
+            values[target] = match.group(2).strip()[:3000]
+    title_key = "titre" if "titre" in values else "title" if "title" in values else None
+    if title_key and not values[title_key]:
+        for line in lines[:20]:
+            if 8 <= len(line) <= 240 and not re.match(r"^(résumé|abstract|sommaire|table des matières|mots[- ]clés|keywords)\b", line, re.I):
+                values[title_key] = line
+                break
+    doi = re.search(r"\b10\.\d{4,9}/[^\s<>]+", text or "", re.I)
+    if doi:
+        doi_value = doi.group(0).rstrip(".,;)")
+        for key in ("reference",):
+            if key in values and not values[key]:
+                values[key] = doi_value
+        for key in ("lien", "url"):
+            if key in values and not values[key]:
+                values[key] = "https://doi.org/" + doi_value
+    return values
+
+
+def _extract_metadata_with_ai(prompt, fallback_text="", fallback_fields=None):
     api_key = _assistant_gemini_key()
     if not api_key:
         raise RuntimeError("La clé Gemini n'est pas configurée. Ajoutez GEMINI_API_KEY dans les secrets Streamlit.")
@@ -3365,17 +3434,38 @@ def _extract_metadata_with_ai(prompt):
     try:
         return _gemini_metadata_json_cached(prompt, api_key, model)
     except RuntimeError as exc:
-        if "HTTP 503" not in str(exc):
+        error_text = str(exc).lower()
+        transient = (
+            "http 503" in error_text or "délai gemini dépassé" in error_text
+            or "timed out" in error_text or "timeout" in error_text
+        )
+        if not transient:
             raise
-        fallback_model = "gemini-3.8-flash" if model != "gemini-3.8-flash" else "gemini-3.5-flash-lite"
+        timed_out = "délai gemini dépassé" in error_text or "timed out" in error_text or "timeout" in error_text
+        fallback_model = (
+            "gemini-3.1-flash-lite" if timed_out and model != "gemini-3.1-flash-lite"
+            else "gemini-3.8-flash" if model != "gemini-3.8-flash"
+            else "gemini-3.5-flash-lite"
+        )
         try:
             return _gemini_metadata_json_cached(prompt, api_key, fallback_model)
         except RuntimeError as fallback_exc:
-            if "HTTP 503" not in str(fallback_exc):
+            fallback_text_error = str(fallback_exc).lower()
+            fallback_transient = (
+                "http 503" in fallback_text_error or "délai gemini dépassé" in fallback_text_error
+                or "timed out" in fallback_text_error or "timeout" in fallback_text_error
+            )
+            if not fallback_transient:
                 raise
+            if fallback_text and fallback_fields:
+                local_values = _local_document_metadata(fallback_text, fallback_fields)
+                if any(str(value).strip() for value in local_values.values()):
+                    st.warning("Gemini n’a pas répondu après plusieurs tentatives. Les informations clairement repérées dans le document ont été préremplies localement; vérifiez-les avant l’enregistrement.")
+                    return local_values
             raise RuntimeError(
-                f"Gemini est temporairement surchargé sur les modèles {model} et {fallback_model}. "
-                "Réessayez dans quelques instants. Détail : " + str(fallback_exc)
+                f"Les modèles Gemini {model} et {fallback_model} n’ont pas répondu. "
+                "Aucun champ n’a été inventé; vérifiez que le document contient du texte sélectionnable. "
+                "Détail : " + str(fallback_exc)
             ) from fallback_exc
 
 def render_ai_assistant():
@@ -4111,7 +4201,7 @@ def render_documentations():
                     "Type parmi Livre, Article scientifique, Rapport, Mémoire, Thèse, Document technique, Publication scientifique, Brochure, Revue, Autre. "
                     f"Consigne : {doc_instruction}\n\nTEXTE SOURCE :\n{doc_text[:18000]}")
                 with st.spinner("Extraction des métadonnées bibliographiques…"):
-                    vals=_extract_metadata_with_ai(doc_prompt)
+                    vals=_extract_metadata_with_ai(doc_prompt, fallback_text=doc_text, fallback_fields=doc_fields)
                 if not isinstance(vals, dict): raise RuntimeError("La réponse IA n'est pas structurée en champs bibliographiques.")
                 for fld in doc_fields:
                     val=vals.get(fld,"")
@@ -4614,7 +4704,7 @@ def _scientific_document_prefill(form_prefix, expected_type):
                 f"Consigne complémentaire : {instruction}\n\nDOCUMENT SOURCE :\n{text[:18000]}"
             )
             with st.spinner("Extraction des informations bibliographiques…"):
-                values = _extract_metadata_with_ai(task)
+                values = _extract_metadata_with_ai(task, fallback_text=text, fallback_fields=fields)
             if not isinstance(values, dict):
                 raise RuntimeError("L’IA n’a pas retourné les champs structurés attendus.")
             for field in fields:
