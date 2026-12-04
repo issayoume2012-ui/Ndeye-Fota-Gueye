@@ -120,6 +120,21 @@ def ensure_storage_bucket():
         # de créer des buckets. L'upload sera tenté normalement.
         return True
 
+@st.cache_resource(show_spinner=False)
+def _storage_bucket_checked(bucket_name):
+    """Évite de relister les buckets Supabase à chaque téléversement."""
+    client = init_supabase_storage()
+    if client is None:
+        return False
+    try:
+        buckets = client.storage.list_buckets()
+        names = {getattr(b, "name", None) or (b.get("name") if isinstance(b, dict) else None) for b in buckets}
+        if bucket_name not in names:
+            client.storage.create_bucket(bucket_name, {"public": False})
+        return True
+    except Exception:
+        return True
+
 def upload_to_supabase(uploaded, subdir=""):
     """Envoie le fichier lourd vers Supabase Storage et retourne son chemin."""
     if uploaded is None:
@@ -130,7 +145,7 @@ def upload_to_supabase(uploaded, subdir=""):
             "Supabase Storage n'est pas configuré. Ajoutez SUPABASE_URL et "
             "SUPABASE_SERVICE_ROLE_KEY dans les Secrets."
         )
-    ensure_storage_bucket()
+    _storage_bucket_checked(SUPABASE_BUCKET)
     original = Path(uploaded.name).name
     safe = re.sub(r"[^A-Za-z0-9._-]", "_", original).strip("._") or "fichier"
     stamp = datetime.now().strftime("%Y%m%d_%H%M%S_%f")
@@ -4116,7 +4131,7 @@ def render_documentations():
                 resume=st.text_area("Résumé / description",key="doc_new_summary")
                 lien=google_drive_link_input("Lien du document / Google Drive",key="documentation_complete_link")
                 observations_doc=st.text_area("Observations sur le document",key="doc_new_observations")
-                doc_file=st.file_uploader("Joindre le fichier PDF ou Word (.pdf, .docx)",type=["pdf","docx"],key="doc_new_attachment",help="Le fichier sera conservé dans le stockage sécurisé lors de l’enregistrement.")
+                st.caption("Pour extraire automatiquement les métadonnées, utilisez le formulaire « Préremplir la fiche ». Le fichier source n’est pas conservé comme pièce jointe.")
         consultation_values=[]
         for i in range(int(consultation_count)):
             n=i+1
@@ -4152,7 +4167,7 @@ def render_documentations():
         elif invalid_due: st.error("Chaque date de retour prévue doit être postérieure ou égale à la date du prêt.")
         else:
             if creating:
-                stored_doc_file=save_uploaded(doc_file,"documentations") if doc_file is not None else ""
+                stored_doc_file=""
                 item_id=q("INSERT INTO library_items(inventaire,cote,isbn,titre,auteurs,editeur,annee,type_document,domaine,thematique,mots_cles,exemplaires,disponibles,localisation,etat,format_document,resume,fichier,lien,observations) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?) RETURNING id",(inventaire or None,cote,isbn,titre.strip(),auteurs,editeur,_optional_year(annee),type_doc,domaine,thematique,keywords,exemplaires,disponibles,localisation,etat,format_doc,resume,stored_doc_file,lien,observations_doc))
             else:
                 item_id=existing_id
@@ -4226,7 +4241,7 @@ def render_documentations():
             edit_copies=c1.number_input("Nombre d’exemplaires",1,10000,value=int(item.get("exemplaires") or 1))
             edit_available=c2.number_input("Exemplaires disponibles",0,10000,value=int(item.get("disponibles") or 0))
             edit_summary=st.text_area("Résumé / description",value=item.get("resume") or "")
-            edit_file=st.file_uploader("Remplacer / joindre le fichier PDF ou Word",type=["pdf","docx"],key=f"documentation_edit_file_{item_id}")
+            edit_file=None
             edit_link=google_drive_link_input("Lien / référence web / document Drive",value=item.get("lien") or "",key=f"documentation_edit_link_{item_id}")
             edit_notes=st.text_area("Observations",value=item.get("observations") or "")
             edit_saved=st.form_submit_button("💾 Enregistrer les modifications",type="primary",use_container_width=True)
