@@ -4071,7 +4071,9 @@ def render_documentations():
         with st.form("documentation_ai_source_form"):
             doc_source=st.file_uploader("Joindre le document (PDF ou Word .docx)",type=["pdf","docx"],key="doc_ai_source_file",help="25 Mo maximum. Le texte extrait est mis en cache pour éviter les lectures répétées.")
             doc_instruction=st.text_input("Consigne à l’IA (facultatif)",value="Extrais les métadonnées bibliographiques sans rien inventer.",key="doc_ai_instruction")
-            doc_extract=st.form_submit_button("✨ Extraire et remplir la fiche documentaire",disabled=doc_source is None)
+            # Un formulaire Streamlit ne relance pas l'application à la sélection du fichier.
+            # Ne pas désactiver le bouton sur doc_source : cela crée un blocage permanent.
+            doc_extract=st.form_submit_button("✨ Extraire et remplir la fiche documentaire")
         if doc_extract and doc_source is not None:
             try:
                 doc_text=_extract_uploaded_ai_document(doc_source)
@@ -4104,6 +4106,8 @@ def render_documentations():
                 st.session_state["doc_ai_prefill_notice"]=f"Fiche préremplie à partir de {doc_source.name}. Vérifiez les données."
                 st.rerun()
             except Exception as exc: st.error(f"Extraction impossible : {exc}")
+        elif doc_extract:
+            st.error("Joignez d’abord un document PDF ou Word .docx.")
         if st.session_state.get("doc_ai_prefill_notice"): st.success(st.session_state["doc_ai_prefill_notice"])
     with st.form("documentation_complete_form"):
 
@@ -4565,7 +4569,9 @@ def _scientific_document_prefill(form_prefix, expected_type):
             value="Extrais les informations nécessaires et remplis les champs de la fiche.",
             key=f"{form_prefix}_source_instruction"
         )
-        extract_clicked = st.form_submit_button("✨ Extraire et remplir les champs", type="secondary", disabled=upload is None)
+        # La sélection d'un fichier dans un formulaire ne provoque pas de rerun ;
+        # le bouton doit rester cliquable pour soumettre fichier et consigne ensemble.
+        extract_clicked = st.form_submit_button("✨ Extraire et remplir les champs", type="secondary")
     if extract_clicked and upload is not None:
         try:
             text = _extract_uploaded_ai_document(upload)
@@ -4598,6 +4604,8 @@ def _scientific_document_prefill(form_prefix, expected_type):
             st.rerun()
         except Exception as exc:
             st.error(f"Extraction impossible : {exc}")
+    elif extract_clicked:
+        st.error("Joignez d’abord un document PDF ou Word .docx.")
     notice = st.session_state.get(f"{form_prefix}_prefill_notice")
     if notice: st.success(notice)
     st.caption("L’IA préremplit uniquement les champs ; elle n’enregistre rien automatiquement.")
