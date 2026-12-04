@@ -4228,7 +4228,7 @@ def render_documentations():
         if mode.startswith("Choisir") and not item_options:
             st.info("Le catalogue est vide : choisissez « Créer une nouvelle fiche documentaire ».")
         # Les champs de création restent repliés et ne s'affichent que pour un nouveau document.
-        titre=auteurs=annee=type_doc=domaine=thematique=inventaire=cote=isbn=editeur=localisation=keywords=exemplaires=disponibles=etat=format_doc=resume=lien=observations_doc=doc_file=None
+        titre=auteurs=annee=type_doc=domaine=thematique=inventaire=cote=isbn=editeur=localisation=keywords=exemplaires=disponibles=etat=format_doc=resume=lien=observations_doc=None
         if mode.startswith("Créer"):
             with st.expander("➕ Détails du nouveau document — remplir la fiche",expanded=True):
                 st.markdown("### Informations du document")
@@ -4248,7 +4248,6 @@ def render_documentations():
                 resume=st.text_area("Résumé / description",key="doc_new_summary")
                 lien=google_drive_link_input("Lien du document / Google Drive (référence à privilégier)",key="documentation_complete_link",help_text="Privilégiez le lien de partage Google Drive ou une URL pérenne. Le lien sera enregistré dans le catalogue et affiché comme référence principale.")
                 observations_doc=st.text_area("Observations sur le document",key="doc_new_observations",help="Note documentaire factuelle : contexte, méthodologie, zone/période, annexes ou particularités utiles, sans information inventée.")
-                doc_file=st.file_uploader("Copie locale PDF ou Word (facultatif)",type=["pdf","docx"],key="doc_new_attachment",help="Le dépôt d’une copie locale est facultatif. Privilégiez le lien Drive ci-dessus ; si une copie est ajoutée, elle sera conservée dans le stockage de l’application.")
         consultation_values=[]
         for i in range(int(consultation_count)):
             n=i+1
@@ -4284,8 +4283,7 @@ def render_documentations():
         elif invalid_due: st.error("Chaque date de retour prévue doit être postérieure ou égale à la date du prêt.")
         else:
             if creating:
-                stored_doc_file=save_uploaded(doc_file,"documentations") if doc_file is not None else ""
-                item_id=q("INSERT INTO library_items(inventaire,cote,isbn,titre,auteurs,editeur,annee,type_document,domaine,thematique,mots_cles,exemplaires,disponibles,localisation,etat,format_document,resume,fichier,lien,observations) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?) RETURNING id",(inventaire or None,cote,isbn,titre.strip(),auteurs,editeur,_optional_year(annee),type_doc,domaine,thematique,keywords,exemplaires,disponibles,localisation,etat,format_doc,resume,stored_doc_file,lien,observations_doc))
+                item_id=q("INSERT INTO library_items(inventaire,cote,isbn,titre,auteurs,editeur,annee,type_document,domaine,thematique,mots_cles,exemplaires,disponibles,localisation,etat,format_document,resume,fichier,lien,observations) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?) RETURNING id",(inventaire or None,cote,isbn,titre.strip(),auteurs,editeur,_optional_year(annee),type_doc,domaine,thematique,keywords,exemplaires,disponibles,localisation,etat,format_doc,resume,"",lien,observations_doc))
             else:
                 item_id=existing_id
             for row in consultation_values:
@@ -4360,7 +4358,6 @@ def render_documentations():
             edit_summary=st.text_area("Résumé / description",value=item.get("resume") or "")
             edit_link=google_drive_link_input("Lien Google Drive / URL (référence à privilégier)",value=item.get("lien") or "",key=f"documentation_edit_link_{item_id}",help_text="Le lien partagé est la référence principale du document.")
             edit_notes=st.text_area("Observations",value=item.get("observations") or "",help="Note documentaire factuelle, sans information inventée.")
-            edit_file=st.file_uploader("Copie locale PDF ou Word (facultatif)",type=["pdf","docx"],key=f"documentation_edit_file_{item_id}")
             edit_saved=st.form_submit_button("💾 Enregistrer les modifications",type="primary",use_container_width=True)
         if edit_saved:
             if not edit_title.strip():
@@ -4368,8 +4365,7 @@ def render_documentations():
             elif edit_available>edit_copies:
                 st.error("Les exemplaires disponibles ne peuvent pas dépasser le nombre total.")
             else:
-                new_file_ref=save_uploaded(edit_file,"documentations") if edit_file is not None else item.get("fichier")
-                q("UPDATE library_items SET titre=?,auteurs=?,annee=?,type_document=?,domaine=?,thematique=?,mots_cles=?,editeur=?,localisation=?,isbn=?,exemplaires=?,disponibles=?,resume=?,fichier=?,lien=?,observations=? WHERE id=?",(edit_title.strip(),edit_authors,int(edit_year),edit_type,edit_domain,edit_theme,edit_keywords,edit_publisher,edit_location,edit_isbn,int(edit_copies),int(edit_available),edit_summary,new_file_ref,edit_link,edit_notes,item_id))
+                q("UPDATE library_items SET titre=?,auteurs=?,annee=?,type_document=?,domaine=?,thematique=?,mots_cles=?,editeur=?,localisation=?,isbn=?,exemplaires=?,disponibles=?,resume=?,lien=?,observations=? WHERE id=?",(edit_title.strip(),edit_authors,int(edit_year),edit_type,edit_domain,edit_theme,edit_keywords,edit_publisher,edit_location,edit_isbn,int(edit_copies),int(edit_available),edit_summary,edit_link,edit_notes,item_id))
                 st.success("Fiche documentaire mise à jour.")
                 st.rerun()
     st.dataframe(items,use_container_width=True,hide_index=True,column_config={"lien":st.column_config.LinkColumn("Lien",display_text="Ouvrir ↗")})
